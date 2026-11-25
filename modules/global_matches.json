@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "rules": [
+    {
+      "id": "global-match-2",
+      "pattern": "http://101.35.251.158:8088/",
+      "enabled": true,
+      "modules": [
+        "suite-manager",
+        "inpatient-summary",
+        "patient-info",
+        "webdav-helper",
+        "inpatient-info",
+        "diagnosis-auto-fill",
+        "herbal-ai",
+        "drug-ai",
+        "clinical-path",
+        "outpatient-assistant"
+      ]
+    }
+  ]
+}
