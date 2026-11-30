@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         智慧医疗病案首页－自动填写患者信息
 // @namespace    http://tampermonkey.net/
-// @version      12.34.124.23
-// @description  v12.34.124.23：可视化底部说明恢复直接显示，移除展开/折叠按钮；保留ICD-10诊断预测、筛选规则及其余功能
+// @version      12.34.124.28
+// @description  v12.34.124.28：修复LIS分页回传与晚注入会话恢复；血糖谱兼容Windows本机路由诊断；保留掌上血糖谱与其余功能
 // @match        *://11.12.199.244:8003/*
 // @match        *://11.12.199.5:8003/*
 // @match        *://11.12.199.244:8000/*
@@ -10,6 +10,7 @@
 // @match        https://lis.seamaty.net/*
 // @match        http://11.12.199.3:8996/attend/attendingPhysician*
 // @match        http://11.12.199.3:8996/attend/patientQuery*
+// @match        http://11.12.199.3:8996/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -28,6 +29,12 @@
 // ==/UserScript==
 (function medicalPatientInfoAutoFillMain() {
     'use strict';
+
+    /* v12.34.124.28：两处血糖谱程序摘要当天仅拒测或空值时统一输出“日期 无”；正常日仍显示“日期 无异常”。 */
+
+    /* v12.34.124.25：两处血糖谱完整基线保留拒测等非空原始状态；程序摘要按日列出数值异常，正常日显示无异常，无有效数值日单独提示；查房本血糖谱窗口两项全局设置补齐边框。 */
+
+    /* v12.34.124.24：血糖谱复用8997认证桥，按mrid及本次住院日期核对；独立保存完整基线，程序摘要仅保留↑/↓异常测值，支持两处LIS/PACS可视化。 */
 
     /* v12.34.124.15：当前DRG分组的拨付费用/每日花费优先读取患者一览预警设置；剩余天数、表格、导出和掌上同步共用解析，不在渲染时改写患者记录。 */
 
@@ -122,8 +129,12 @@
         'medicalPatientRoundBookMedicalManagementAuthV1';
     const ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL =
         'http://11.12.199.3:8997/hospitalApi/api/patient/page';
+    const ROUND_BOOK_MEDICAL_MANAGEMENT_BLOOD_GLUCOSE_URL =
+        'http://11.12.199.3:8997/hospitalApi/api/xtpcl/getByMrid/';
     const ROUND_BOOK_MEDICAL_MANAGEMENT_HELPER_REQUEST_BRIDGE =
         '__tmDoctorDrgLastPatientRequest_v252';
+    // 同一旧请求桥仅捕获一次，避免轮询将刚捕获的血糖谱新token覆盖。
+    let roundBookMedicalManagementLastHelperRequest = '';
 
     function roundBookMedicalManagementPageWindow() {
         try {
@@ -245,23 +256,21 @@
         source
     ) {
         const token = roundBookMedicalManagementHeaderValue(headers, 'token');
-        const requestPayload = roundBookMedicalManagementClone(payload);
-        if (
-            !token ||
-            !requestPayload ||
-            !roundBookMedicalManagementLooksLikePatientRequest(url, requestPayload)
-        ) {
-            return false;
-        }
+        const glucoseRequest = /\/hospitalApi\/api\/xtpcl\/getByMrid\/[^/?]+(?:\?|$)/i.test(String(url || ''));
+        const previous = glucoseRequest ? roundBookMedicalManagementReadAuth() : null;
+        const requestPayload = glucoseRequest
+            ? roundBookMedicalManagementClone(previous && previous.payload) || {}
+            : roundBookMedicalManagementClone(payload);
+        if (!token || (!glucoseRequest && (!requestPayload || !roundBookMedicalManagementLooksLikePatientRequest(url, requestPayload)))) return false;
         try {
             GM_setValue(
                 ROUND_BOOK_MEDICAL_MANAGEMENT_AUTH_GM_KEY,
                 {
                     token: token,
-                    url: String(url || ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL),
+                    url: glucoseRequest ? String(previous && previous.url || ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL) : String(url || ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL),
                     method: String(method || 'POST').toUpperCase(),
                     payload: requestPayload,
-                    hospitalArea: String(requestPayload.hospitalArea || ''),
+                    hospitalArea: String(requestPayload.hospitalArea || previous && previous.hospitalArea || ''),
                     capturedAt: Date.now(),
                     source: String(source || '8996')
                 }
@@ -296,13 +305,22 @@
             const request = page &&
                 page[ROUND_BOOK_MEDICAL_MANAGEMENT_HELPER_REQUEST_BRIDGE];
             if (!request || !request.payload) return false;
-            return roundBookMedicalManagementPersistAuth(
+            const signature = JSON.stringify([
+                request.url || ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL,
+                request.method || 'POST',
+                roundBookMedicalManagementHeaderValue(request.headers || {}, 'token'),
+                request.payload
+            ]);
+            if (signature === roundBookMedicalManagementLastHelperRequest) return false;
+            const captured = roundBookMedicalManagementPersistAuth(
                 request.url || ROUND_BOOK_MEDICAL_MANAGEMENT_API_URL,
                 request.method || 'POST',
                 request.headers || {},
                 request.payload,
                 'DRG助手请求桥'
             );
+            if (captured) roundBookMedicalManagementLastHelperRequest = signature;
+            return captured;
         } catch (error) {
             return false;
         }
@@ -884,206 +902,236 @@
         const params = new URLSearchParams(location.search || '');
         const barcode = String(params.get('barcode') || '').trim();
         const taskId = String(params.get('ohaTaskId') || '').trim();
-        const parentOrigin = location.protocol + '//' +
-            location.hostname + ':8003';
-        let lastDomSignature = '';
+        if (!barcode || !taskId || window.parent === window) return;
         let pageWindow = window;
-        try {
-            if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
-                pageWindow = unsafeWindow;
-            }
-        } catch (error) {
-            pageWindow = window;
+        try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow) pageWindow = unsafeWindow; } catch (error) {}
+        const origin = location.protocol + '//' + location.hostname + ':8003';
+        const pages = new Map(), viewers = new Set();
+        const MAX_PAGES = 100;
+        let session = '', expected = 0, running = false, stopped = false, rendering = false;
+        let lastDom = '', scanTimer = 0, collectTimer = 0, lifetimeTimer = 0;
+        const nativeFetch = typeof pageWindow.fetch === 'function' ? pageWindow.fetch : null;
+
+        function text(value) { return String(value == null ? '' : value).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(); }
+        function post(type, items, extra) {
+            if (stopped) return;
+            const value = JSON.stringify(Object.assign({ type: 'OHA_ROUND_BOOK_LIS_' + type, taskId: taskId,
+                barcode: barcode, items: items || [] }, extra || {}));
+            try { (pageWindow.parent || window.parent).postMessage(value, origin); }
+            catch (error) { try { window.parent.postMessage(value, origin); } catch (ignored) {} }
         }
-
-        /* 仅处理查房本创建且携带任务标识的隐藏报告页。 */
-        if (!barcode || !taskId) return;
-
-        function normalizeCellText(value) {
-            return String(value == null ? '' : value)
-                .replace(/\u00a0/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-        }
-
-        function dedupeItems(items) {
-            const result = [];
-            const seen = new Set();
-            (Array.isArray(items) ? items : []).forEach(function (item) {
-                const key = [
-                    item.seq, item.code, item.name, item.value,
-                    item.unit, item.reference, item.flag
-                ].join('|');
-                if (seen.has(key)) return;
-                seen.add(key);
-                result.push(item);
+        function rows(root) {
+            const result = [], seen = new Set();
+            if (!root || !root.querySelectorAll) return result;
+            root.querySelectorAll('table tr').forEach(function (row) {
+                const cells = Array.from(row.children || []).filter(function (cell) { return cell.tagName === 'TD'; })
+                    .map(function (cell) { return text(cell.textContent); });
+                if (cells.length < 7 || !/^\d+$/.test(cells[0]) || cells.includes('项目名称')) return;
+                const item = { seq: cells[0], code: cells[1].replace(/\s+/g, ''), name: cells[2],
+                    value: cells[3], unit: cells[4], reference: cells[5], flag: cells[6] };
+                const key = JSON.stringify(item);
+                if (!seen.has(key)) { seen.add(key); result.push(item); }
             });
             return result;
         }
-
-        function parseRowsFromRoot(root) {
-            const result = [];
-            if (!root || !root.querySelectorAll) return result;
-            root.querySelectorAll('table tr').forEach(function (row) {
-                const cells = Array.from(row.children || [])
-                    .filter(function (cell) {
-                        return cell && cell.tagName === 'TD';
-                    })
-                    .map(function (cell) {
-                        return normalizeCellText(cell.textContent);
-                    });
-                if (cells.length < 7) return;
-                if (
-                    cells.includes('项目名称') ||
-                    cells.includes('参考值') ||
-                    cells.includes('标志') ||
-                    !/^\d+$/.test(cells[0])
-                ) return;
-                result.push({
-                    seq: cells[0],
-                    code: normalizeCellText(cells[1]).replace(/\s+/g, ''),
-                    name: cells[2],
-                    value: cells[3],
-                    unit: cells[4],
-                    reference: cells[5],
-                    flag: cells[6]
-                });
-            });
-            return dedupeItems(result);
-        }
-
-        function parseRowsFromHtml(raw) {
-            if (!raw) return [];
-            let html = String(raw);
-            try {
-                const parsed = JSON.parse(html);
-                if (typeof parsed === 'string') html = parsed;
-            } catch (error) {
-                // 原始响应本身即HTML时直接解析。
+        function parsePage(raw, index) {
+            let html = String(raw || '');
+            try { const parsed = JSON.parse(html); if (typeof parsed === 'string') html = parsed; } catch (error) {}
+            const metadata = html.match(/@ar\.page\.metadata\s*\{[^}]*pageindex\s*:\s*(\d+)/i);
+            if (metadata && Number(metadata[1]) !== index) throw new Error('报告分页索引不一致');
+            const documentValue = new DOMParser().parseFromString(html, 'text/html');
+            const items = rows(documentValue);
+            if (!metadata && !items.length && !documentValue.querySelector('.ar-report-viewer-page')) {
+                throw new Error('分页接口未返回可识别的报告页面');
             }
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            return parseRowsFromRoot(doc);
+            return items;
         }
-
-        function postItems(type, items, extra) {
-            if (!window.parent || window.parent === window) return;
-            window.parent.postMessage(
-                Object.assign({
-                    type: type,
-                    taskId: taskId,
-                    barcode: barcode,
-                    items: Array.isArray(items) ? items : []
-                }, extra || {}),
-                parentOrigin
-            );
+        function pageAddress(url) {
+            try {
+                const parsed = new URL(String(url || ''), location.href);
+                if (parsed.origin !== location.origin) return null;
+                const match = parsed.pathname.match(/^(.*\/api\/reporting\/view\/[^/]+)\/page\/(\d+)\/?$/i);
+                return match ? { base: parsed.origin + match[1], page: Number(match[2]) } : null;
+            } catch (error) { return null; }
         }
-
-        function captureReportPage(url, html, source) {
-            const textUrl = String(url || '');
-            if (!textUrl.includes('/api/reporting/view/')) return;
-            const match = textUrl.match(/\/page\/(\d+)/);
-            if (!match) return;
-            postItems(
-                'OHA_ROUND_BOOK_LIS_REPORT_PAGE',
-                parseRowsFromHtml(html),
-                {
-                    page: Number(match[1]),
-                    source: source || 'network'
+        function count(value) {
+            const number = Number(value);
+            return Number.isInteger(number) && number > 0 ? number : 0;
+        }
+        function recoverSession() {
+            if (session || stopped) return;
+            try {
+                const performanceValue = pageWindow.performance || window.performance;
+                const entries = performanceValue && performanceValue.getEntriesByType('resource') || [];
+                for (let index = entries.length - 1; index >= 0; index -= 1) {
+                    const address = pageAddress(entries[index].name);
+                    if (!address) continue;
+                    session = address.base;
+                    schedule();
+                    return;
                 }
-            );
+            } catch (error) {}
+            document.querySelectorAll('iframe[src]').forEach(function (frame) {
+                if (session) return;
+                const address = pageAddress(frame.src);
+                if (address) { session = address.base; schedule(); }
+            });
         }
-
-        if (typeof pageWindow.fetch === 'function') {
-            const nativeFetch = pageWindow.fetch;
+        function discoverViewer() {
+            ['viewer', 'jsViewer', 'reportViewer', 'arViewer'].forEach(function (key) {
+                try { if (pageWindow[key] && typeof pageWindow[key].pageCount === 'function') viewers.add(pageWindow[key]); } catch (error) {}
+            });
+            try {
+                const api = pageWindow.GrapeCity && pageWindow.GrapeCity.ActiveReports && pageWindow.GrapeCity.ActiveReports.JSViewer;
+                if (api && typeof api.create === 'function' && !api.create.__ohaLisPageCapture) {
+                    const original = api.create;
+                    const wrapped = function () { const viewer = original.apply(this, arguments); if (viewer) viewers.add(viewer); return viewer; };
+                    wrapped.__ohaLisPageCapture = true;
+                    api.create = wrapped;
+                }
+            } catch (error) {}
+            viewers.forEach(function (viewer) {
+                try { expected = Math.max(expected, count(viewer.pageCount())); } catch (error) {}
+            });
+            // The toolbar's "1 / 2" is outside the actual report pages, tables and dates.
+            document.querySelectorAll('[role="toolbar"] span, [role="toolbar"] div, #viewerContainer span').forEach(function (node) {
+                if (node.children.length > 2 || node.closest('.ar-report-viewer-page') || node.closest('table')) return;
+                const match = text(node.textContent).match(/^\d+\s*\/\s*(\d+)$/);
+                if (match) expected = Math.max(expected, count(match[1]));
+            });
+        }
+        function captureMetadata(url, raw) {
+            if (!/\/api\/reporting\//i.test(String(url || '')) || /\/page\/\d+/i.test(String(url || ''))) return;
+            let value;
+            try { value = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (error) { return; }
+            let announced = 0, terminal = false, pending = false, definitiveTotal = false;
+            function visit(object, depth) {
+                if (!object || typeof object !== 'object' || depth > 5) return;
+                Object.keys(object).forEach(function (key) {
+                    const item = object[key], normalized = key.toLowerCase().replace(/[_-]/g, '');
+                    if (['pagecount','totalpages','totalpagecount'].includes(normalized)) {
+                        announced = Math.max(announced, count(item));
+                        if (normalized !== 'pagecount' && count(item)) definitiveTotal = true;
+                    }
+                    if (['isrendering','isprocessing'].includes(normalized) && typeof item === 'boolean') {
+                        if (item) pending = true; else terminal = true;
+                    }
+                    if (['complete','completed','iscomplete','iscompleted'].includes(normalized) && item === true) terminal = true;
+                    if (['status','state'].includes(normalized) && typeof item === 'string') {
+                        if (/^(rendering|processing|inprogress|running)$/i.test(item)) pending = true;
+                        if (/^(complete|completed|ready|done|finished)$/i.test(item)) terminal = true;
+                    }
+                    if (item && typeof item === 'object') visit(item, depth + 1);
+                });
+            }
+            visit(value, 0);
+            if (pending) rendering = true;
+            else if (terminal) rendering = false;
+            // A rendering progress pageCount can still grow. Only a final total confirms completion.
+            if (!pending && (terminal || definitiveTotal)) expected = Math.max(expected, announced);
+        }
+        function capturePage(url, raw) {
+            const address = pageAddress(url);
+            if (!address) return;
+            if (session && session !== address.base) return;
+            session = address.base;
+            try {
+                const items = parsePage(raw, address.page);
+                pages.set(address.page, items);
+                post('REPORT_PAGE', items, { page: address.page });
+            } catch (error) {
+                post('REPORT_STATE', [], { state: 'collecting', error: error.message });
+            }
+            schedule();
+        }
+        async function readPage(index) {
+            if (!nativeFetch) throw new Error('当前查看器不支持分页请求');
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timeout = window.setTimeout(function () { if (controller) controller.abort(); }, 10000);
+            try {
+                const response = await nativeFetch.call(pageWindow, session + '/page/' + index, {
+                    method: 'GET', credentials: 'include', cache: 'no-store',
+                    headers: { Accept: 'application/json' }, signal: controller ? controller.signal : undefined
+                });
+                if (response.status < 200 || response.status >= 300) throw new Error('第' + (index + 1) + '页HTTP ' + response.status);
+                const raw = await response.text();
+                const items = parsePage(raw, index);
+                pages.set(index, items);
+                post('REPORT_PAGE', items, { page: index });
+            } finally { window.clearTimeout(timeout); }
+        }
+        function schedule() {
+            if (running || stopped || !session || collectTimer) return;
+            post('REPORT_STATE', [], { state: 'collecting', expectedPageCount: expected });
+            collectTimer = window.setTimeout(function () { collectTimer = 0; collect(); }, 600);
+        }
+        async function collect() {
+            if (running || stopped) return;
+            running = true;
+            let errorText = '', complete = false;
+            try {
+                discoverViewer();
+                for (let index = 0; index < MAX_PAGES && !stopped; index += 1) {
+                    discoverViewer();
+                    if (expected && index >= expected && !rendering) { complete = true; break; }
+                    if (!pages.has(index)) {
+                        let error = null;
+                        for (let attempt = 0; attempt < 2; attempt += 1) {
+                            try { await readPage(index); error = null; break; }
+                            catch (failure) { error = failure; await new Promise(function (resolve) { window.setTimeout(resolve, 250); }); discoverViewer(); }
+                        }
+                        if (error) { errorText = error.message; break; }
+                    }
+                }
+                discoverViewer();
+                if (expected > 0 && expected <= MAX_PAGES && !rendering) {
+                    complete = Array.from({ length: expected }, function (_, index) { return index; }).every(function (index) { return pages.has(index); });
+                }
+                if (!complete && !errorText) errorText = expected > MAX_PAGES ? '报告页数超过' + MAX_PAGES + '页上限' : '未确认报告总页数或报告尚未完成渲染';
+            } catch (error) { errorText = error.message; }
+            if (!stopped) post('REPORT_STATE', [], { state: complete ? 'complete' : 'partial', expectedPageCount: expected,
+                loadedPages: Array.from(pages.keys()).sort(function (a,b) { return a-b; }), error: complete ? '' : errorText });
+            running = false;
+        }
+        if (nativeFetch) {
             pageWindow.fetch = function () {
                 const args = arguments;
                 return nativeFetch.apply(this, args).then(function (response) {
-                    try {
-                        const request = args[0];
-                        const url = response.url ||
-                            (typeof request === 'string'
-                                ? request
-                                : request && request.url || '');
-                        if (
-                            String(url).includes('/api/reporting/view/') &&
-                            /\/page\/\d+/.test(String(url))
-                        ) {
-                            response.clone().text().then(function (html) {
-                                captureReportPage(url, html, 'fetch');
-                            }).catch(function () {});
-                        }
-                    } catch (error) {
-                        // DOM扫描仍会兜底。
+                    const input = args[0], url = response.url || (typeof input === 'string' ? input : input && input.url || '');
+                    if (/\/api\/reporting\//i.test(String(url)) && response.status >= 200 && response.status < 300) {
+                        response.clone().text().then(function (raw) { captureMetadata(url, raw); capturePage(url, raw); }).catch(function () {});
                     }
                     return response;
                 });
             };
         }
-
-        const pageXhr = pageWindow.XMLHttpRequest || XMLHttpRequest;
-        const nativeOpen = pageXhr.prototype.open;
-        const nativeSend = pageXhr.prototype.send;
-        pageXhr.prototype.open = function (method, url) {
-            this.__roundBookLisUrl = String(url || '');
-            return nativeOpen.apply(this, arguments);
-        };
-        pageXhr.prototype.send = function () {
-            this.addEventListener('load', function () {
-                try {
-                    const url = this.responseURL ||
-                        this.__roundBookLisUrl || '';
-                    if (
-                        !String(url).includes('/api/reporting/view/') ||
-                        !/\/page\/\d+/.test(String(url))
-                    ) return;
-                    let html = '';
-                    try {
-                        html = this.responseText || '';
-                    } catch (error) {}
-                    captureReportPage(url, html, 'xhr');
-                } catch (error) {
-                    // DOM扫描仍会兜底。
-                }
-            });
-            return nativeSend.apply(this, arguments);
-        };
-
-        function scanRenderedDom() {
-            try {
-                const root = document.querySelector('#viewerContainer') ||
-                    document.body;
-                const items = parseRowsFromRoot(root);
-                if (!items.length) return;
+        const Xhr = pageWindow.XMLHttpRequest;
+        if (Xhr && Xhr.prototype) {
+            const open = Xhr.prototype.open, send = Xhr.prototype.send;
+            Xhr.prototype.open = function (method, url) { this.__ohaLisAllPagesUrl = String(url || ''); return open.apply(this, arguments); };
+            Xhr.prototype.send = function () {
+                this.addEventListener('load', function () {
+                    if (this.status < 200 || this.status >= 300) return;
+                    try { const url = this.responseURL || this.__ohaLisAllPagesUrl; captureMetadata(url, this.responseText); capturePage(url, this.responseText); } catch (error) {}
+                });
+                return send.apply(this, arguments);
+            };
+        }
+        function scan() {
+            if (stopped) return;
+            discoverViewer();
+            recoverSession();
+            const items = rows(document.querySelector('#viewerContainer') || document.body);
+            if (items.length) {
                 const signature = JSON.stringify(items);
-                if (signature === lastDomSignature) return;
-                lastDomSignature = signature;
-                postItems(
-                    'OHA_ROUND_BOOK_LIS_DOM_SNAPSHOT',
-                    items,
-                    { source: 'rendered-dom' }
-                );
-            } catch (error) {
-                // 单次DOM读取失败不停止后续扫描。
+                if (signature !== lastDom) { lastDom = signature; post('DOM_SNAPSHOT', items); }
             }
         }
-
-        function startDomScan() {
-            let count = 0;
-            const timer = window.setInterval(function () {
-                count += 1;
-                scanRenderedDom();
-                if (count >= 40) window.clearInterval(timer);
-            }, 500);
-            scanRenderedDom();
-        }
-
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', startDomScan, {
-                once: true
-            });
-        } else {
-            startDomScan();
-        }
+        post('REPORT_STATE', [], { state: 'ready' });
+        scan();
+        scanTimer = window.setInterval(scan, 300);
+        window.addEventListener('pagehide', function () { stopped = true; window.clearInterval(scanTimer); window.clearTimeout(collectTimer); window.clearTimeout(lifetimeTimer); });
+        lifetimeTimer = window.setTimeout(function () { window.clearInterval(scanTimer); }, 45000);
     }
 
     if (location.port === '8000') {
@@ -25288,6 +25336,13 @@
             baselineExtendedLisText: '',
             baselineExtendedLisCapturedAt: '',
             baselineExtendedLisSource: '',
+            baselineBloodGlucoseText: '',
+            baselineBloodGlucoseCapturedAt: '',
+            baselineBloodGlucoseSource: '',
+            baselineBloodGlucoseRange: '',
+            baselineBloodGlucoseCount: 0,
+            baselineBloodGlucoseInterfaceLastError: '',
+            baselineBloodGlucoseInterfaceUpdatedAt: 0,
             baselineLisPacsCapturedAt: '',
             baselineLisPacsSource: '',
             baselineLisPacsRange: '',
@@ -25477,6 +25532,13 @@
             source.baselineExtendedLisSource,
             60
         );
+        record.baselineBloodGlucoseText = roundBookClip(source.baselineBloodGlucoseText, ROUND_BOOK_MAX_LIS_PACS_BASELINE_TEXT);
+        record.baselineBloodGlucoseCapturedAt = roundBookClip(source.baselineBloodGlucoseCapturedAt, 100);
+        record.baselineBloodGlucoseSource = roundBookClip(source.baselineBloodGlucoseSource, 80);
+        record.baselineBloodGlucoseRange = roundBookClip(source.baselineBloodGlucoseRange, 100);
+        record.baselineBloodGlucoseCount = Math.max(0, Number(source.baselineBloodGlucoseCount) || 0);
+        record.baselineBloodGlucoseInterfaceLastError = roundBookClip(source.baselineBloodGlucoseInterfaceLastError, 1000);
+        record.baselineBloodGlucoseInterfaceUpdatedAt = Number(source.baselineBloodGlucoseInterfaceUpdatedAt) || 0;
         record.baselineLisPacsCapturedAt = roundBookClip(
             source.baselineLisPacsCapturedAt,
             100
@@ -25895,7 +25957,7 @@
 
     function roundBookDefaultProgramPreprocessConfig() {
         return {
-            schemaVersion: 11,
+            schemaVersion: 12,
             order: false,
             vital: false,
             /*
@@ -25923,6 +25985,8 @@
              * 当前患者住院号调用赛雅特公网LIS并刷新扩展LIS基线。
              */
             autoCallExtendedLisInterface: false,
+            autoCallBloodGlucoseInterface: false,
+            mergeBloodGlucoseBaseline: true,
             /*
              * v12.34.69：扩展LIS程序摘要标题合并开关。
              * 默认开启以保持v12.34.68行为：扩展LIS直接并入【LIS程序摘要】。
@@ -25946,7 +26010,7 @@
             ? value
             : {};
         return {
-            schemaVersion: 11,
+            schemaVersion: 12,
             order: source.order === true,
             vital: source.vital === true,
             /* 旧版没有该字段时按新默认值“开启过滤”迁移。 */
@@ -25963,6 +26027,8 @@
                 source.mergeExtendedLisBaseline === true,
             autoCallExtendedLisInterface:
                 source.autoCallExtendedLisInterface === true,
+            autoCallBloodGlucoseInterface: source.autoCallBloodGlucoseInterface === true,
+            mergeBloodGlucoseBaseline: source.mergeBloodGlucoseBaseline !== false,
             /*
              * 旧配置没有该字段时按默认“合并摘要标题”迁移。
              */
@@ -26047,6 +26113,10 @@
             config.mergeExtendedLisBaseline = enabled === true;
         } else if (key === 'autoCallExtendedLisInterface') {
             config.autoCallExtendedLisInterface = enabled === true;
+        } else if (key === 'autoCallBloodGlucoseInterface') {
+            config.autoCallBloodGlucoseInterface = enabled === true;
+        } else if (key === 'mergeBloodGlucoseBaseline') {
+            config.mergeBloodGlucoseBaseline = enabled === true;
         } else if (key === 'mergeExtendedLisSummaryTitle') {
             config.mergeExtendedLisSummaryTitle = enabled === true;
         } else if (key === 'orderVisualHideCustom') {
@@ -27717,6 +27787,9 @@
             barcode: roundBookMobileVisualClip(source.barcode, 300),
             reportStatus: roundBookMobileVisualClip(source.reportStatus, 300),
             error: roundBookMobileVisualClip(source.error, 1000),
+            pageCount: Math.max(0, Number(source.pageCount) || 0),
+            expectedPageCount: Math.max(0, Number(source.expectedPageCount) || 0),
+            complete: source.complete === true ? true : source.complete === false ? false : null,
             items: (Array.isArray(source.items) ? source.items : [])
                 .slice(0, 600)
                 .map(roundBookMobileLisItem)
@@ -27773,6 +27846,26 @@
         };
     }
 
+    function roundBookMobileBloodGlucoseVisualPayload(record) {
+        const raw = roundBookPlain(record && record.baselineBloodGlucoseText);
+        if (!raw) return { state: 'unqueried', records: [] };
+        try {
+            const data = roundBookBloodGlucoseParseBaseline(raw, record);
+            const records = data.records.map(function (row) {
+                const output = { date: roundBookBloodGlucoseDate(row.createTime) };
+                ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.forEach(function (field) {
+                    output[field.key] = row[field.key] == null ? null : String(row[field.key]);
+                });
+                return output;
+            });
+            return { schemaVersion: 1, kind: 'round-book-blood-glucose-visual', state: 'success',
+                hospitalName: data.hospitalName, range: data.range, capturedAt: data.capturedAt || record.baselineBloodGlucoseCapturedAt || '',
+                count: records.length, records: records };
+        } catch (error) {
+            return { state: 'error', records: [], error: String(error && error.message || error) };
+        }
+    }
+
     function roundBookMobileLisPacsVisualPayload(record) {
         const sourceRecord = record && typeof record === 'object'
             ? record
@@ -27792,6 +27885,7 @@
             })
             : [];
         const kingmed = roundBookMobileKingMedVisualPayload(data);
+        const bloodGlucose = roundBookMobileBloodGlucoseVisualPayload(sourceRecord);
         const pacsOrders = data && data.pacs && Array.isArray(data.pacs.orders)
             ? data.pacs.orders.slice(0, 800).map(function (order) {
                 const source = order && typeof order === 'object' ? order : {};
@@ -27871,7 +27965,7 @@
             }
         }
 
-        if (!reports.length && !pacsOrders.length && !pacsReports.length && !extended.reports.length && !extended.rawText && kingmed.state === 'unqueried') {
+        if (!reports.length && !pacsOrders.length && !pacsReports.length && !extended.reports.length && !extended.rawText && kingmed.state === 'unqueried' && bloodGlucose.state === 'unqueried') {
             return null;
         }
         const range = data && data.range && typeof data.range === 'object'
@@ -27896,7 +27990,8 @@
                 orders: pacsOrders,
                 reports: pacsReports
             },
-            extendedLis: extended
+            extendedLis: extended,
+            bloodGlucose: bloodGlucose
         };
     }
 
@@ -28031,7 +28126,7 @@
             kind: 'medical-patient-round-book-mobile-snapshot',
             schemaVersion: 3,
             sourceScript: 'medical-patient-info',
-            sourceScriptVersion: '12.34.124.23',
+            sourceScriptVersion: '12.34.124.28',
             generatedAt: new Date().toISOString(),
             currentDate: roundBookDateKey(modal._roundBookDate),
             recordCount: Object.keys(records).length,
@@ -29741,6 +29836,13 @@
                 target[field] = record[field];
             }
         });
+        if (roundBookPlain(record.baselineBloodGlucoseText) &&
+            (!roundBookPlain(target.baselineBloodGlucoseText) ||
+                Number(record.baselineBloodGlucoseInterfaceUpdatedAt) > Number(target.baselineBloodGlucoseInterfaceUpdatedAt || 0))) {
+            Object.keys(record).filter(function (field) { return /^baselineBloodGlucose/.test(field); }).forEach(function (field) {
+                target[field] = record[field];
+            });
+        }
         target.groupIds = Array.from(new Set(
             target.groupIds.concat(record.groupIds || [])
         ));
@@ -32176,66 +32278,55 @@
         window.clearInterval(task.abortTimer);
         if (task.iframe && task.iframe.parentNode) task.iframe.remove();
         roundBookLisReportPending.delete(taskId);
-        if (error) {
-            task.reject(error);
-            return;
-        }
+        if (error) { task.reject(error); return; }
         let items = [];
-        Array.from(task.pages.keys()).sort(function (first, second) {
-            return first - second;
-        }).forEach(function (page) {
-            items = items.concat(task.pages.get(page) || []);
-        });
-        items = roundBookLisPacsDedupeItems(
-            items.concat(task.domItems || [])
-        );
-        task.resolve({
-            status: items.length
-                ? 'ok'
-                : (timeoutFinish ? 'timeout_no_items' : 'no_items'),
-            barcode: task.barcode,
-            items: items,
-            pageCount: task.pages.size,
-            domCount: (task.domItems || []).length
-        });
+        Array.from(task.pages.keys()).sort(function (a,b) { return a-b; }).forEach(function (page) { items = items.concat(task.pages.get(page) || []); });
+        items = roundBookLisPacsDedupeItems(items.concat(task.domItems || []));
+        const complete = task.complete === true;
+        const warning = complete ? '' : (task.pageError || (!task.bridgeReady
+            ? '未收到8000报告桥握手，请刷新页面并确认新版脚本已加载到报告页'
+            : !task.pages.size ? '报告桥已连接但未捕获分页会话，请重新提取；完整性未确认'
+            : timeoutFinish ? '报告分页读取超时，完整性未确认' : '报告分页完整性未确认'));
+        task.resolve({ status: complete ? (items.length ? 'ok' : 'no_items') : 'partial', barcode: task.barcode,
+            items: items, pageCount: task.pages.size, expectedPageCount: Number(task.expectedPageCount) || 0,
+            complete: complete, error: warning, domCount: (task.domItems || []).length });
     }
 
     function roundBookEnsureLisReportBridge() {
         if (roundBookLisReportBridgeReady) return;
         roundBookLisReportBridgeReady = true;
         window.addEventListener('message', function (event) {
-            const expectedOrigin = location.protocol + '//' +
-                ROUND_BOOK_LIS_REPORT_HOST + ':' +
-                ROUND_BOOK_LIS_REPORT_PORT;
+            const expectedOrigin = location.protocol + '//' + ROUND_BOOK_LIS_REPORT_HOST + ':' + ROUND_BOOK_LIS_REPORT_PORT;
             if (event.origin !== expectedOrigin) return;
-            const data = event.data || {};
-            if (
-                data.type !== 'OHA_ROUND_BOOK_LIS_REPORT_PAGE' &&
-                data.type !== 'OHA_ROUND_BOOK_LIS_DOM_SNAPSHOT'
-            ) return;
-            const task = roundBookLisReportPending.get(
-                String(data.taskId || '')
-            );
-            if (!task || task.settled) return;
-            if (
-                roundBookOneLine(data.barcode) !==
-                roundBookOneLine(task.barcode)
-            ) return;
+            let data;
+            try { data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data || {}; } catch (error) { return; }
+            if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+            if (!['OHA_ROUND_BOOK_LIS_REPORT_PAGE','OHA_ROUND_BOOK_LIS_DOM_SNAPSHOT','OHA_ROUND_BOOK_LIS_REPORT_STATE'].includes(data.type)) return;
+            const task = roundBookLisReportPending.get(String(data.taskId || ''));
+            if (!task || task.settled || roundBookOneLine(data.barcode) !== roundBookOneLine(task.barcode)) return;
+            // Tampermonkey/WebView2 may expose a null or wrapped event.source.
+            // Bind by the exact report origin, per-request random task ID and barcode.
+            task.bridgeReady = true;
+            window.clearTimeout(task.quietTimer);
+            if (data.type === 'OHA_ROUND_BOOK_LIS_REPORT_STATE') {
+                task.expectedPageCount = Math.max(Number(task.expectedPageCount) || 0, Number(data.expectedPageCount) || 0);
+                task.pageError = String(data.error || '');
+                if (data.state === 'complete' || data.state === 'partial') {
+                    task.complete = data.state === 'complete' && task.expectedPageCount > 0 &&
+                        task.expectedPageCount <= 100 && Array.from({ length: task.expectedPageCount }, function (_,i) { return i; })
+                            .every(function (index) { return task.pages.has(index); });
+                    roundBookLisFinishReport(task.taskId, false);
+                }
+                return;
+            }
             const incoming = roundBookLisPacsDedupeItems(data.items);
             if (data.type === 'OHA_ROUND_BOOK_LIS_REPORT_PAGE') {
-                const page = Math.max(0, Number(data.page) || 0);
-                const previous = task.pages.get(page) || [];
-                if (incoming.length >= previous.length) {
-                    task.pages.set(page, incoming);
-                }
-            } else if (incoming.length > task.domItems.length) {
-                task.domItems = incoming;
-            }
-            if (!incoming.length) return;
-            window.clearTimeout(task.quietTimer);
-            task.quietTimer = window.setTimeout(function () {
-                roundBookLisFinishReport(task.taskId, false);
-            }, 2500);
+                const page = Number(data.page);
+                if (!Number.isInteger(page) || page < 0 || page >= 100) return;
+                const previous = task.pages.get(page);
+                if (!previous || incoming.length >= previous.length) task.pages.set(page, incoming);
+            } else if (incoming.length > task.domItems.length) task.domItems = incoming;
+            // Only an explicit all-pages state completes the task. A quiet first page is insufficient.
         });
     }
 
@@ -32246,8 +32337,13 @@
         }
         roundBookEnsureLisReportBridge();
         return new Promise(function (resolve, reject) {
-            const taskId = 'lis-' + Date.now().toString(36) + '-' +
-                Math.random().toString(36).slice(2, 10);
+            let nonce;
+            try {
+                const bytes = new Uint32Array(4);
+                window.crypto.getRandomValues(bytes);
+                nonce = Array.from(bytes).map(function (value) { return value.toString(16).padStart(8, '0'); }).join('');
+            } catch (error) { nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2); }
+            const taskId = 'lis-' + Date.now().toString(36) + '-' + nonce;
             const iframe = document.createElement('iframe');
             iframe.setAttribute('aria-hidden', 'true');
             iframe.style.cssText = [
@@ -32271,12 +32367,12 @@
                 quietTimer: 0,
                 hardTimer: 0,
                 abortTimer: 0,
-                settled: false
+                settled: false, complete: false, bridgeReady: false, expectedPageCount: 0, pageError: ''
             };
             roundBookLisReportPending.set(taskId, task);
             task.hardTimer = window.setTimeout(function () {
                 roundBookLisFinishReport(taskId, true);
-            }, 20000);
+            }, 45000);
             task.abortTimer = window.setInterval(function () {
                 if (!roundBookAbortRequested(modal)) return;
                 const abortError = new Error('同步已由用户中止');
@@ -33035,11 +33131,12 @@
                 lisReports.push(Object.assign({}, order, {
                     reportStatus: report.status,
                     items: report.items,
-                    pageCount: report.pageCount,
+                    pageCount: report.pageCount, expectedPageCount: report.expectedPageCount, complete: report.complete,
                     domCount: report.domCount,
-                    error: ''
+                    error: report.error || ''
                 }));
-                if (!report.items.length) failedCount += 1;
+                if (!report.items.length || report.complete !== true) failedCount += 1;
+                if (report.error) errors.push((order.name || 'LIS报告') + '：' + report.error);
             } catch (error) {
                 if (roundBookAbortRequested(modal)) throw error;
                 failedCount += 1;
@@ -34964,7 +35061,499 @@
             : body;
     }
 
-    function roundBookLisPacsOutputWithExtended(
+    /******************************************************************
+     * v12.34.124.24：8997血糖谱；完整基线、异常摘要、只读可视化共用
+     * 同一确定性解析器。仅保留血糖字段，不保存测量人身份证或token。
+     ******************************************************************/
+    const ROUND_BOOK_BLOOD_GLUCOSE_HOSPITAL = '济南健佳中医医院';
+    const ROUND_BOOK_BLOOD_GLUCOSE_FIELDS = [
+        { key: 'breakfastBefore', label: '空腹', visual: '早餐前（空腹）', post: false },
+        { key: 'breakfastAfter', label: '餐后', visual: '早餐后', post: true },
+        { key: 'lunchBefore', label: '午餐前', visual: '午餐前', post: false },
+        { key: 'lunchAfter', label: '午餐后', visual: '午餐后', post: true },
+        { key: 'dinnerBefore', label: '晚餐前', visual: '晚餐前', post: false },
+        { key: 'dinnerAfter', label: '晚餐后', visual: '晚餐后', post: true },
+        { key: 'sleepBefore', label: '睡前', visual: '睡前', post: true },
+        { key: 'random', label: '随机', visual: '随机', post: false }
+    ];
+
+    function roundBookBloodGlucoseDate(value) {
+        const match = roundBookOneLine(value).match(
+            /^(20\d{2})[-\/.](\d{1,2})[-\/.](\d{1,2})(?:[ T]|$)/
+        );
+        if (!match) return '';
+        const y = Number(match[1]), m = Number(match[2]), d = Number(match[3]);
+        const date = new Date(Date.UTC(y, m - 1, d));
+        if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return '';
+        return match[1] + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    }
+
+    function roundBookBloodGlucoseMeasurement(value, field) {
+        const text = roundBookOneLine(value).slice(0, 60);
+        // 不使用parseFloat：拒测、HI/LO、范围文字等不能变成虚构测值。
+        const match = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[↑↓]?\s*(?:mmol\s*\/\s*l)?$/i);
+        const number = match ? Number(match[1]) : NaN;
+        if (!Number.isFinite(number)) return { text: text, numeric: false, direction: '' };
+        const post = Boolean(field && field.post);
+        // 用户指定：餐后/睡前3.9＜值＜7.8；空腹/餐前/随机3.9–6.1（含边界）。
+        const direction = (post ? number <= 3.9 : number < 3.9)
+            ? '↓'
+            : (post ? number >= 7.8 : number > 6.1) ? '↑' : '';
+        return { text: match[1], numeric: true, number: number, direction: direction };
+    }
+
+    function roundBookBloodGlucoseResponseRows(payload) {
+        function find(value, depth) {
+            if (Array.isArray(value)) return value;
+            if (!value || typeof value !== 'object' || depth > 5) return null;
+            if (value.success === false || (value.code !== undefined && value.code !== null && !['0', '200', '00000'].includes(String(value.code)))) {
+                const authFailed = /^(401|403)$/.test(String(value.code));
+                throw new Error(authFailed
+                    ? '8997认证失效，请回8996患者查询页或血糖谱页面重新查询后重试'
+                    : '血糖谱接口返回业务失败，未覆盖已有基线');
+            }
+            for (const key of ['rows', 'records', 'list', 'data', 'result']) {
+                if (value[key] === undefined || value[key] === null) continue;
+                const rows = find(value[key], depth + 1);
+                if (rows !== null) {
+                    if (Number(value.total) > rows.length) {
+                        throw new Error('血糖谱接口返回记录不完整，未覆盖已有基线');
+                    }
+                    return rows;
+                }
+            }
+            return null;
+        }
+        const rows = find(payload, 0);
+        if (!rows) throw new Error('血糖谱接口未返回可识别的记录数组，未覆盖已有基线');
+        return rows;
+    }
+
+    function roundBookBloodGlucoseNormalizePayload(payload, record, range) {
+        const source = typeof payload === 'string' ? JSON.parse(payload) : payload;
+        const targetNo = roundBookCleanAdmissionNo(record && record.admissionNo);
+        const storedNo = roundBookCleanAdmissionNo(source && source.admissionNo);
+        if (targetNo && storedNo && storedNo !== targetNo) throw new Error('血糖谱基线住院号与当前患者不一致');
+        const expectedNo = targetNo || storedNo;
+        const rows = source && source.kind === 'blood-glucose-baseline' && Array.isArray(source.records)
+            ? source.records
+            : roundBookBloodGlucoseResponseRows(source);
+        const bounds = range || (source && source.range) || {};
+        const start = roundBookBloodGlucoseDate(bounds.startDate || (record && record.admissionDate));
+        const end = roundBookBloodGlucoseDate(bounds.endDate) || roundBookToday();
+        const byKey = new Map();
+        const warnings = [];
+        let unmatched = 0, invalidDates = 0, outOfRange = 0;
+        let hospitalName = roundBookOneLine(source && (source.hospitalName || source.institutionName));
+        rows.forEach(function (row, index) {
+            if (!row || typeof row !== 'object' || Array.isArray(row)) {
+                throw new Error('血糖谱记录结构无效，未覆盖已有基线');
+            }
+            if (String(row.delFlag || '0') !== '0') return;
+            // mrid才是接口使用的住院号，不能拿indepaid或姓名替代。
+            const mrid = roundBookCleanAdmissionNo(row.mrid);
+            if (!mrid || (expectedNo && mrid !== expectedNo)) { unmatched += 1; return; }
+            const name = roundBookCleanName(row.patientName);
+            if (name && roundBookCleanName(record && record.name) && name !== roundBookCleanName(record.name)) {
+                throw new Error('血糖谱接口住院号匹配但姓名不符，未覆盖已有基线');
+            }
+            // 补录/修改时间不能代替测量所属日期；只使用createTime。
+            const date = roundBookBloodGlucoseDate(row.createTime);
+            if (!date) { invalidDates += 1; return; }
+            if ((start && date < start) || (end && date > end)) { outOfRange += 1; return; }
+            if (!ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.some(function (field) { return Object.prototype.hasOwnProperty.call(row, field.key); })) {
+                throw new Error('血糖谱记录缺少血糖项目字段，未覆盖已有基线');
+            }
+            const clean = {
+                id: roundBookOneLine(row.id).slice(0, 80),
+                mrid: mrid,
+                createTime: roundBookOneLine(row.createTime).slice(0, 40),
+                updateTime: roundBookOneLine(row.updateTime).slice(0, 40)
+            };
+            ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.forEach(function (field) {
+                clean[field.key] = row[field.key] === null || row[field.key] === undefined
+                    ? null : roundBookOneLine(row[field.key]).slice(0, 60);
+            });
+            const institution = roundBookOneLine(row.hospitalName || row.institutionName ||
+                (/医院|卫生院|医疗中心/.test(String(row.hospitalArea || '')) ? row.hospitalArea : ''));
+            if (institution) {
+                if (hospitalName && hospitalName !== institution) throw new Error('血糖谱返回多个检查机构，未覆盖已有基线');
+                hospitalName = institution;
+            }
+            const key = clean.id ? 'id:' + clean.id : JSON.stringify(clean);
+            const previous = byKey.get(key);
+            if (previous && (previous.mrid !== clean.mrid || roundBookBloodGlucoseDate(previous.createTime) !== date)) {
+                throw new Error('血糖谱记录ID对应多个患者或日期，未覆盖已有基线');
+            }
+            if (!previous || clean.updateTime >= previous.updateTime) byKey.set(key, clean);
+        });
+        if (unmatched && !byKey.size) throw new Error('血糖谱未匹配当前住院号，未覆盖已有基线');
+        if (invalidDates && !byKey.size) throw new Error('血糖谱记录缺少有效createTime，未覆盖已有基线');
+        if (unmatched) warnings.push('跳过非当前住院号/缺少mrid的记录' + unmatched + '条');
+        if (invalidDates) warnings.push('跳过缺少有效createTime的记录' + invalidDates + '条');
+        if (outOfRange) warnings.push('跳过本次住院日期范围外记录' + outOfRange + '条');
+        const records = Array.from(byKey.values()).sort(function (a, b) {
+            return roundBookBloodGlucoseDate(a.createTime).localeCompare(roundBookBloodGlucoseDate(b.createTime)) ||
+                a.createTime.localeCompare(b.createTime) || a.id.localeCompare(b.id);
+        });
+        return {
+            schemaVersion: 1,
+            kind: 'blood-glucose-baseline',
+            admissionNo: expectedNo || (records[0] && records[0].mrid) || '',
+            hospitalName: hospitalName || ROUND_BOOK_BLOOD_GLUCOSE_HOSPITAL,
+            range: { startDate: start, endDate: end, label: start ? (start === end ? start : start + ' 至 ' + end) : '截至' + end },
+            capturedAt: roundBookOneLine(source && source.capturedAt) || '',
+            records: records,
+            warnings: warnings
+        };
+    }
+
+    function roundBookBloodGlucoseParseBaseline(rawText, record) {
+        if (!roundBookPlain(rawText)) return null;
+        return roundBookBloodGlucoseNormalizePayload(rawText, record);
+    }
+
+    function roundBookBloodGlucoseOutput(data, abnormalOnly) {
+        if (!data) return '';
+        const byDate = new Map();
+        (data.records || []).forEach(function (row) {
+            const date = roundBookBloodGlucoseDate(row.createTime);
+            if (!date) return;
+            if (!byDate.has(date)) byDate.set(date, { values: [], numericCount: 0 });
+            const day = byDate.get(date);
+            ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.forEach(function (field) {
+                const value = roundBookBloodGlucoseMeasurement(row[field.key], field);
+                // 完整基线保留非空原文；摘要只收集数值异常，并统计当天有效测值。
+                if (value.numeric) {
+                    day.numericCount += 1;
+                    if (abnormalOnly === true && !value.direction) return;
+                } else if (abnormalOnly === true || !value.text) {
+                    return;
+                }
+                day.values.push(field.label + value.text + value.direction);
+            });
+        });
+        const body = Array.from(byDate.keys()).sort().map(function (date) {
+            const day = byDate.get(date);
+            if (day.values.length) return date + ' ' + day.values.join('，');
+            if (abnormalOnly === true) {
+                // 拒测/空值不能据此判为正常；只评价已返回的有效数值。
+                return date + ' ' + (day.numericCount ? '无异常' : '无');
+            }
+            return '';
+        }).filter(Boolean).join('；');
+        return '血糖谱结果（mmol/L）：' + (body || '当前范围未提取到有效数值') +
+            '（' + (data.hospitalName || ROUND_BOOK_BLOOD_GLUCOSE_HOSPITAL) + '）';
+    }
+
+    function roundBookAppendBloodGlucoseOutput(base, rawText, record, preprocess, enabled) {
+        if (enabled === false || !roundBookPlain(rawText)) return base;
+        const data = roundBookBloodGlucoseParseBaseline(rawText, record);
+        return [base, preprocess === true ? '【血糖谱程序摘要】' : '【血糖谱完整基线】',
+            roundBookBloodGlucoseOutput(data, preprocess === true)].filter(Boolean).join('\n');
+    }
+
+    async function roundBookReadBloodGlucoseInterface(record, modal) {
+        roundBookThrowIfAborted(modal);
+        const admissionNo = roundBookCleanAdmissionNo(record && record.admissionNo);
+        if (!admissionNo) throw new Error('缺少有效住院号，无法调用血糖谱接口');
+        const auth = roundBookMedicalManagementReadAuth();
+        if (!auth || !roundBookPlain(auth.token)) {
+            throw new Error('尚未捕获8997认证；请在8996患者查询页或血糖谱页面查询一次后重试');
+        }
+        const range = await roundBookLisPacsQueryRange(record);
+        roundBookThrowIfAborted(modal);
+        const payload = await new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: ROUND_BOOK_MEDICAL_MANAGEMENT_BLOOD_GLUCOSE_URL + encodeURIComponent(admissionNo),
+                headers: { 'Accept': 'application/json, text/plain, */*', 'token': String(auth.token), 'Referer': 'http://11.12.199.3:8996/' },
+                data: null,
+                anonymous: true,
+                timeout: 16000,
+                // getByMrid为无请求体POST；不发送patient/page的查询条件。
+                onload: function (response) {
+                    if (response.status === 400) {
+                        reject(new Error('血糖谱接口HTTP 400；若使用OHA Windows，请应用本机血糖谱路由修复并完全重启客户端后重试')); return;
+                    }
+                    if (response.status === 401 || response.status === 403) {
+                        reject(new Error('8997血糖谱认证失效，请回8996重新查询后重试')); return;
+                    }
+                    if (response.status < 200 || response.status >= 300) {
+                        reject(new Error('血糖谱接口HTTP ' + response.status)); return;
+                    }
+                    try { resolve(JSON.parse(response.responseText)); }
+                    catch (error) { reject(new Error('血糖谱接口未返回有效JSON，未覆盖已有基线')); }
+                },
+                onerror: function () { reject(new Error('血糖谱接口跨域请求失败')); },
+                ontimeout: function () { reject(new Error('血糖谱接口请求超时')); },
+                onabort: function () { reject(new Error('血糖谱接口请求已中止')); }
+            });
+        });
+        roundBookThrowIfAborted(modal);
+        const data = roundBookBloodGlucoseNormalizePayload(payload, record, range);
+        data.capturedAt = new Date().toISOString();
+        const text = JSON.stringify(data);
+        if (text.length > ROUND_BOOK_MAX_LIS_PACS_BASELINE_TEXT) throw new Error('血糖谱完整基线过大，已停止保存');
+        return { data: data, text: text, count: data.records.length, range: data.range.label, warnings: data.warnings };
+    }
+
+    async function roundBookRefreshBloodGlucoseInterface(record, modal) {
+        try {
+            const result = await roundBookReadBloodGlucoseInterface(record, modal);
+            // 仅在身份、日期、结构和中止状态全部复核完成后替换已有基线。
+            roundBookThrowIfAborted(modal);
+            record.baselineBloodGlucoseText = result.text;
+            record.baselineBloodGlucoseCapturedAt = result.data.capturedAt;
+            record.baselineBloodGlucoseSource = '8997-blood-glucose-interface';
+            record.baselineBloodGlucoseRange = result.range;
+            record.baselineBloodGlucoseCount = result.count;
+            record.baselineBloodGlucoseInterfaceLastError = result.warnings.join('；');
+            record.baselineBloodGlucoseInterfaceUpdatedAt = Date.now();
+            record.baselineUpdatedAt = Date.now();
+            record.updatedAt = Date.now();
+            return result;
+        } catch (error) {
+            record.baselineBloodGlucoseInterfaceLastError = String(error && error.message || error);
+            record.baselineBloodGlucoseInterfaceUpdatedAt = Date.now();
+            record.updatedAt = Date.now();
+            throw error;
+        }
+    }
+
+    function roundBookMergeBloodGlucoseBaselineEnabled() {
+        return roundBookLoadProgramPreprocessConfig().mergeBloodGlucoseBaseline !== false;
+    }
+
+    function roundBookAutoCallBloodGlucoseInterfaceEnabled(modal) {
+        return roundBookProgramPreprocessConfig(modal).autoCallBloodGlucoseInterface === true;
+    }
+
+    function roundBookLisPacsOutputWithExtended(data, record, preprocess, mergeExtended, mergeSummaryTitle, mergeBloodGlucose) {
+        const base = data && data.supplementalOnly === true
+            ? (mergeExtended === true ? roundBookExtendedLisOutput(record && record.baselineExtendedLisText, preprocess === true) : '')
+            : roundBookLisPacsOutputWithExtendedLisOnly(data, record, preprocess, mergeExtended, mergeSummaryTitle);
+        return roundBookAppendBloodGlucoseOutput(base, record && record.baselineBloodGlucoseText, record,
+            preprocess === true, mergeBloodGlucose === undefined ? roundBookMergeBloodGlucoseBaselineEnabled() : mergeBloodGlucose === true);
+    }
+
+    function baselineDataBloodGlucoseVisualHtml(rawText, record) {
+        if (!roundBookPlain(rawText)) return '';
+        const data = roundBookBloodGlucoseParseBaseline(rawText, record);
+        const cells = (data.records || []).map(function (row) {
+            return '<tr><td style="white-space:nowrap;">' + escapeHtml(roundBookBloodGlucoseDate(row.createTime)) + '</td>' +
+                ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.map(function (field) {
+                    const value = roundBookBloodGlucoseMeasurement(row[field.key], field);
+                    const color = value.direction === '↑' ? '#c2410c' : value.direction === '↓' ? '#2563a8' : value.numeric ? '#27343c' : '#75838c';
+                    return '<td style="white-space:nowrap;color:' + color + ';font-weight:' + (value.direction ? 'bold' : 'normal') + ';">' +
+                        escapeHtml((value.text || '—') + value.direction) + '</td>';
+                }).join('') + '</tr>';
+        }).join('');
+        return '<section class="lis-pacs-visual-section blood-glucose-visual-section">' +
+            '<div class="lis-pacs-visual-section-title"><span>血糖谱完整基线（mmol/L）</span><span>' + data.records.length + ' 条记录</span></div>' +
+            '<div class="lis-pacs-visual-note">空腹、午晚餐前及随机：3.9–6.1（含边界）；餐后及睡前：3.9＜值＜7.8。↑偏高、↓偏低；空值以—显示，拒测等原文保留，不参与异常提取。检查机构：' + escapeHtml(data.hospitalName) + '</div>' +
+            '<div class="lis-pacs-visual-report"><div class="lis-pacs-visual-table-wrap"><table><thead><tr><th>日期</th>' +
+                ROUND_BOOK_BLOOD_GLUCOSE_FIELDS.map(function (field) { return '<th>' + escapeHtml(field.visual) + '</th>'; }).join('') +
+            '</tr></thead><tbody>' + (cells || '<tr><td colspan="9" class="lis-pacs-visual-empty">当前范围没有血糖谱记录。</td></tr>') + '</tbody></table></div></div>' +
+            '<div class="lis-pacs-visual-note" style="white-space:pre-wrap;">' + escapeHtml(roundBookBloodGlucoseOutput(data, false)) + '</div></section>';
+    }
+
+    function baselineDataRefreshLisBloodGlucoseSource(modal) {
+        const section = baselineDataSection(modal, 'lisPacs');
+        const output = baselineDataSectionOutput(modal, 'lisPacs', 'source');
+        if (!section || !output || !section._baselineLisPacsData) return;
+        const checkbox = section.querySelector('[data-baseline-lis-call-blood-glucose]');
+        const record = modal._baselineDataRecord;
+        const readable = (section._baselineLisSourcePrefix || '') + roundBookAppendBloodGlucoseOutput(
+            roundBookLisPacsOutput(section._baselineLisPacsData, false),
+            section._baselineBloodGlucoseText, record, false, Boolean(checkbox && checkbox.checked));
+        output._baselineReadableText = readable;
+        if (output.dataset.viewMode !== 'raw') output.value = readable;
+    }
+
+    function roundBookOpenBloodGlucoseBaselineData(modal, recordKey, parentLayer, onChange) {
+        const getRecord = function () { return modal && modal._roundBookStore && modal._roundBookStore.records[recordKey]; };
+        if (!getRecord()) throw new Error('患者记录不存在');
+        const old = document.getElementById('medical-patient-round-book-blood-glucose-viewer');
+        if (old) old.remove();
+        const layer = document.createElement('div');
+        layer.id = 'medical-patient-round-book-blood-glucose-viewer';
+        layer.setAttribute('role', 'dialog');
+        layer.setAttribute('aria-modal', 'true');
+        layer.setAttribute('aria-label', '血糖谱基线数据');
+        layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.46);font-family:"Microsoft YaHei",Arial,sans-serif;';
+        layer.innerHTML = '<div style="width:min(1040px,calc(100vw - 34px));height:min(760px,calc(100vh - 34px));background:#fff;border-radius:8px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 14px 46px rgba(0,0,0,.38);">' +
+            '<div style="height:50px;flex:none;background:' + MODAL_HEADER_COLOR + ';color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 16px;"><b>血糖谱基线数据</b><button type="button" class="blood-glucose-close" style="border:0;background:transparent;color:white;font-size:28px;cursor:pointer;">×</button></div>' +
+            '<div style="padding:12px 14px;display:flex;flex:1;min-height:0;flex-direction:column;gap:9px;overflow:auto;">' +
+                '<label style="display:flex;gap:7px;padding:8px;border:1px solid #bfdbfe;border-radius:5px;background:#eff6ff;color:#1d4ed8;font-size:13px;line-height:1.6;"><input type="checkbox" class="blood-glucose-auto-call"><span><b>自动调用血糖谱接口（全局）</b>：查房本显式同步LIS/PACS时同时读取本次住院血糖谱；默认关闭，接口失败保留已有血糖谱并提示。</span></label>' +
+                '<label style="display:flex;gap:7px;padding:8px;border:1px solid #86cfa7;border-radius:5px;background:#f0fdf4;color:#166534;font-size:13px;line-height:1.6;"><input type="checkbox" class="blood-glucose-merge"><span><b>合并血糖谱基线（全局）</b>：已保存的血糖谱进入LIS/PACS列；跟随主窗口“程序预处理”显示完整测值及拒测等原始状态，或逐日异常摘要（正常日显示“无异常”）。</span></label>' +
+                '<div class="blood-glucose-meta" style="font-size:12px;line-height:1.6;color:#334155;"></div>' +
+                '<div style="font-size:12px;line-height:1.6;color:#64748b;">空腹、午晚餐前及随机3.9–6.1（含边界）；餐后及睡前3.9＜值＜7.8。拒测等原始状态保留在完整基线；摘要按日提取数值异常，正常日显示“无异常”，当天仅拒测或空值时显示“无”。空值与血酮不作为血糖结果，全程不调用AI。</div>' +
+                '<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;flex:1;min-height:180px;">' +
+                    '<section style="display:flex;flex-direction:column;min-height:0;gap:5px;"><b style="font-size:12px;" class="blood-glucose-source-title">完整血糖谱基线</b><textarea class="blood-glucose-source" readonly spellcheck="false" style="box-sizing:border-box;width:100%;flex:1;min-height:150px;border:1px solid #b9d9e7;border-radius:6px;padding:10px;resize:none;line-height:1.6;font-size:12px;"></textarea></section>' +
+                    '<section style="display:flex;flex-direction:column;min-height:0;gap:5px;"><b style="font-size:12px;">程序预处理：异常值 / 无异常</b><textarea class="blood-glucose-summary" readonly spellcheck="false" style="box-sizing:border-box;width:100%;flex:1;min-height:150px;border:1px solid #c4b5fd;border-radius:6px;padding:10px;resize:none;line-height:1.6;font-size:12px;background:#fafafa;"></textarea></section>' +
+                '</div>' +
+                '<div class="blood-glucose-status" style="min-height:20px;font-size:12px;line-height:1.6;color:#64748b;"></div>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+                    '<button type="button" class="blood-glucose-call-interface">调用血糖谱接口</button>' +
+                    '<button type="button" class="blood-glucose-toggle-raw">原始JSON</button>' +
+                    '<button type="button" class="blood-glucose-copy-full">复制完整基线</button>' +
+                    '<button type="button" class="blood-glucose-copy-summary">复制异常摘要</button>' +
+                    '<button type="button" class="blood-glucose-visual">可视化渲染</button>' +
+                    '<button type="button" class="blood-glucose-clear">清空血糖谱基线</button>' +
+                '</div>' +
+            '</div></div>';
+        (parentLayer || document.body).appendChild(layer);
+        layer.querySelectorAll('button:not(.blood-glucose-close)').forEach(function (button) {
+            button.style.cssText = 'min-height:34px;border:1px solid #a7d8ca;border-radius:5px;background:#f0fdf4;color:#166534;padding:0 12px;cursor:pointer;';
+        });
+        const auto = layer.querySelector('.blood-glucose-auto-call');
+        const merge = layer.querySelector('.blood-glucose-merge');
+        const source = layer.querySelector('.blood-glucose-source');
+        const summary = layer.querySelector('.blood-glucose-summary');
+        const status = layer.querySelector('.blood-glucose-status');
+        let rawMode = false;
+        function setStatus(message, type) {
+            status.textContent = message || '';
+            status.style.color = type === 'error' ? '#b91c1c' : type === 'ok' ? '#15803d' : '#b45309';
+        }
+        function render() {
+            const record = getRecord();
+            if (!record) { layer.remove(); return; }
+            auto.checked = roundBookAutoCallBloodGlucoseInterfaceEnabled(modal);
+            merge.checked = roundBookMergeBloodGlucoseBaselineEnabled();
+            const data = roundBookBloodGlucoseParseBaseline(record.baselineBloodGlucoseText, record);
+            source.value = data ? (rawMode ? JSON.stringify(data, null, 2) : roundBookBloodGlucoseOutput(data, false)) : '';
+            summary.value = data ? roundBookBloodGlucoseOutput(data, true) : '';
+            layer.querySelector('.blood-glucose-source-title').textContent = rawMode ? '完整结构化基线JSON' : '完整血糖谱基线';
+            layer.querySelector('.blood-glucose-toggle-raw').textContent = rawMode ? '返回完整基线' : '原始JSON';
+            layer.querySelector('.blood-glucose-meta').textContent = [
+                record.name, '住院号' + record.admissionNo,
+                data ? '检查机构：' + data.hospitalName : '',
+                data ? '查询范围：' + data.range.label : '',
+                data ? '记录数：' + data.records.length : '尚未读取血糖谱',
+                record.baselineBloodGlucoseCapturedAt ? '读取时间：' + roundBookOrderBaselineTimeLabel(record.baselineBloodGlucoseCapturedAt) : ''
+            ].filter(Boolean).join('；');
+        }
+        function apply() {
+            const result = roundBookApplyLisPacsGlobalModeToCurrentDate(modal,
+                roundBookLisPacsGlobalPreprocessEnabled(modal._roundBookStore));
+            roundBookSaveStore(modal._roundBookStore);
+            roundBookRender(modal);
+            if (typeof onChange === 'function') onChange();
+            render();
+            return result;
+        }
+        function isBusy() {
+            return Boolean(modal._roundBookListSyncBusy || modal._roundBookDataSyncBusy || modal._roundBookBatchBusy ||
+                modal._roundBookColumnSyncBusy || modal._roundBookCellSyncBusy || modal._roundBookSyncBusyKey);
+        }
+        function busyGuard() {
+            if (!isBusy()) return false;
+            setStatus('当前已有读取或同步任务执行中，请结束后再操作血糖谱。', 'warn');
+            return true;
+        }
+        auto.addEventListener('change', function () {
+            if (busyGuard()) { render(); return; }
+            roundBookSetProgramPreprocessOption(modal, 'autoCallBloodGlucoseInterface', auto.checked);
+            setStatus(auto.checked ? '已开启自动调用；下次查房本显式同步LIS/PACS时读取血糖谱。' : '已关闭自动调用；仍可手动读取。', 'ok');
+        });
+        merge.addEventListener('change', function () {
+            if (busyGuard()) { render(); return; }
+            try {
+                roundBookSetProgramPreprocessOption(modal, 'mergeBloodGlucoseBaseline', merge.checked);
+                const result = apply();
+                setStatus('已更新合并设置及当前日期' + result.applied + '位患者的列内容。', result.failed ? 'warn' : 'ok');
+            } catch (error) { setStatus('设置保存失败：' + error.message, 'error'); }
+        });
+        layer.querySelector('.blood-glucose-call-interface').addEventListener('click', async function () {
+            if (busyGuard()) return;
+            const target = getRecord();
+            if (!target) return;
+            roundBookResetAbort(modal);
+            modal._roundBookLisPacsBusyKey = recordKey;
+            modal._roundBookSyncBusyKey = recordKey;
+            const controls = Array.from(layer.querySelectorAll('button:not(.blood-glucose-close),input'));
+            controls.forEach(function (button) { button.disabled = true; });
+            const button = this;
+            button.textContent = '读取中…';
+            setStatus('正在读取本次住院血糖谱……', 'warn');
+            roundBookRender(modal);
+            try {
+                const result = await roundBookRefreshBloodGlucoseInterface(target, modal);
+                // 多标签页合并可能更新记录对象；只合并本次实际读取的血糖谱字段。
+                const current = getRecord();
+                if (!current) throw new Error('患者记录已移除，血糖谱未写入');
+                if (current !== target) {
+                    Object.keys(target).filter(function (key) { return /^baselineBloodGlucose/.test(key); }).forEach(function (key) { current[key] = target[key]; });
+                    current.baselineUpdatedAt = Date.now();
+                    current.updatedAt = Date.now();
+                }
+                apply();
+                setStatus('血糖谱已保存：' + result.count + '条记录；' + result.range + '。' +
+                    (result.warnings.length ? ' 提示：' + result.warnings.join('；') : '完整基线与异常摘要已更新。'), result.warnings.length ? 'warn' : 'ok');
+            } catch (error) {
+                roundBookSaveStore(modal._roundBookStore);
+                setStatus('血糖谱读取失败：' + String(error && error.message || error), 'error');
+            } finally {
+                modal._roundBookLisPacsBusyKey = '';
+                modal._roundBookSyncBusyKey = '';
+                roundBookResetAbort(modal);
+                controls.forEach(function (control) { control.disabled = false; });
+                button.textContent = '调用血糖谱接口';
+                roundBookRender(modal);
+            }
+        });
+        layer.querySelector('.blood-glucose-toggle-raw').addEventListener('click', function () { rawMode = !rawMode; render(); });
+        ['full', 'summary'].forEach(function (side) {
+            layer.querySelector('.blood-glucose-copy-' + side).addEventListener('click', async function () {
+                try {
+                    const record = getRecord();
+                    const data = roundBookBloodGlucoseParseBaseline(record && record.baselineBloodGlucoseText, record);
+                    if (!data) throw new Error('尚无血糖谱基线');
+                    const ok = await qcCopyText(roundBookBloodGlucoseOutput(data, side === 'summary'));
+                    setStatus(ok ? '已复制' + (side === 'summary' ? '异常摘要。' : '完整血糖谱基线。') : '复制失败，请手工选择文本复制。', ok ? 'ok' : 'error');
+                } catch (error) { setStatus(error.message, 'error'); }
+            });
+        });
+        layer.querySelector('.blood-glucose-visual').addEventListener('click', function () {
+            try {
+                const record = getRecord();
+                if (!record || !record.baselineBloodGlucoseText) throw new Error('请先调用血糖谱接口');
+                baselineDataOpenLisPacsVisual(null, roundBookBloodGlucoseSupplementalLisData(record), record);
+            } catch (error) { setStatus('可视化失败：' + error.message, 'error'); }
+        });
+        layer.querySelector('.blood-glucose-clear').addEventListener('click', function () {
+            if (busyGuard()) return;
+            if (!window.confirm('确定清空该患者已保存的血糖谱基线吗？')) return;
+            const record = getRecord();
+            if (!record) return;
+            record.baselineBloodGlucoseText = '';
+            record.baselineBloodGlucoseCapturedAt = '';
+            record.baselineBloodGlucoseSource = '';
+            record.baselineBloodGlucoseRange = '';
+            record.baselineBloodGlucoseCount = 0;
+            record.baselineBloodGlucoseInterfaceLastError = '';
+            record.baselineBloodGlucoseInterfaceUpdatedAt = Date.now();
+            record.updatedAt = Date.now();
+            try { apply(); setStatus('已清空血糖谱基线并更新当前日期列内容。', 'ok'); }
+            catch (error) { setStatus('清空失败：' + error.message, 'error'); }
+        });
+        function close() { layer.remove(); }
+        layer.querySelector('.blood-glucose-close').addEventListener('click', close);
+        layer.addEventListener('click', function (event) { if (event.target === layer) close(); });
+        layer.addEventListener('keydown', function (event) { if (event.key === 'Escape') { event.stopPropagation(); close(); } });
+        render();
+        return layer;
+    }
+
+    function roundBookBloodGlucoseSupplementalLisData(record) {
+        return { version: 1, supplementalOnly: true,
+            range: { label: record && (record.baselineBloodGlucoseRange || record.baselineLisPacsRange) || '补充基线' },
+            lis: { reports: [] }, pacs: { orders: [], reports: [] } };
+    }
+
+    function roundBookLisPacsOutputWithExtendedLisOnly(
         data,
         record,
         preprocess,
@@ -35088,6 +35677,7 @@
             roundBookMergeExtendedLisBaselineEnabled(modal);
         const mergeSummaryTitle =
             roundBookMergeExtendedLisSummaryTitleEnabled(modal);
+        const mergeBloodGlucose = roundBookMergeBloodGlucoseBaselineEnabled();
         Object.keys(store.records).forEach(function (key) {
             const record = store.records[key];
             const raw = roundBookPlain(
@@ -35096,34 +35686,14 @@
             const extendedRaw = roundBookPlain(
                 record && record.baselineExtendedLisText
             );
-            if (
-                !record ||
-                (
-                    !raw &&
-                    !(mergeExtended && extendedRaw)
-                )
-            ) return;
+            const glucoseRaw = roundBookPlain(record && record.baselineBloodGlucoseText);
+            const existingDaily = record && roundBookGetDaily(record, dateKey, false);
+            if (!record || (!raw && !(mergeExtended && extendedRaw) && !(mergeBloodGlucose && glucoseRaw) &&
+                !/【血糖谱(?:完整基线|程序摘要)】/.test(String(existingDaily && existingDaily.lisPacsAuto || '')))) return;
             try {
                 const data = raw
                     ? roundBookLisPacsParseBaseline(raw)
-                    : {
-                        version: 1,
-                        range: {
-                            label:
-                                roundBookPlain(record.baselineLisPacsRange) ||
-                                '仅扩展LIS基线'
-                        },
-                        lis: {
-                            orderCount: 0,
-                            reportCount: 0,
-                            failedCount: 0,
-                            reports: []
-                        },
-                        pacs: {
-                            count: 0,
-                            orders: []
-                        }
-                    };
+                    : roundBookBloodGlucoseSupplementalLisData(record);
                 const daily = roundBookGetDaily(record, dateKey, true);
                 roundBookApplyLisPacsBaselineToDaily(
                     record,
@@ -35167,6 +35737,22 @@
                 );
             }
         }
+        let bloodGlucoseInterfaceResult = null;
+        if (roundBookAutoCallBloodGlucoseInterfaceEnabled(modal)) {
+            roundBookThrowIfAborted(modal);
+            try {
+                bloodGlucoseInterfaceResult = await roundBookRefreshBloodGlucoseInterface(record, modal);
+                (bloodGlucoseInterfaceResult.warnings || []).forEach(function (warning) {
+                    result.warnings.push('血糖谱接口：' + warning);
+                });
+            } catch (error) {
+                if (roundBookAbortRequested(modal)) throw error;
+                if (!Array.isArray(result.warnings)) result.warnings = [];
+                result.warnings.push('血糖谱接口：' + String(error && error.message || error) +
+                    (record.baselineBloodGlucoseText ? '；本次仍沿用上次成功读取的血糖谱' : ''));
+            }
+        }
+        roundBookThrowIfAborted(modal);
         const daily = roundBookGetDaily(
             record,
             roundBookDateKey(dateKey),
@@ -35184,7 +35770,8 @@
         );
         return Object.assign({}, result, {
             value: value,
-            extendedLisInterfaceResult: extendedLisInterfaceResult
+            extendedLisInterfaceResult: extendedLisInterfaceResult,
+            bloodGlucoseInterfaceResult: bloodGlucoseInterfaceResult
         });
     }
 
@@ -46892,6 +47479,9 @@
                         '项）'
                     );
                 }
+                if (lisPacsBaseline.bloodGlucoseInterfaceResult) {
+                    updated.push('血糖谱接口基线（' + lisPacsBaseline.bloodGlucoseInterfaceResult.count + '条记录）');
+                }
                 written.daily.add('lisPacsAuto');
                 if (lisPacsBaseline.warnings.length) {
                     errors.push({ field: 'lisPacsPartial', label: 'LIS/PACS部分报告', message: lisPacsBaseline.warnings.join('；') });
@@ -47923,6 +48513,7 @@
                     '项）'
                 );
             }
+            if (baseline.bloodGlucoseInterfaceResult) updated.push('血糖谱接口基线（' + baseline.bloodGlucoseInterfaceResult.count + '条记录）');
             if (baseline.warnings.length) {
                 updated.push('部分提示：' + baseline.warnings.join('；'));
             }
@@ -49291,6 +49882,7 @@
                             '<button type="button" class="round-book-lis-pacs-copy-preview" style="height:34px;border:1px solid #ddd6fe;border-radius:5px;background:#fff;color:#6d28d9;padding:0 15px;cursor:pointer;">复制预览</button>' +
                             '<button type="button" class="round-book-lis-pacs-visual" style="height:34px;border:1px solid #c4b5fd;border-radius:5px;background:#f5f3ff;color:#6d28d9;padding:0 15px;cursor:pointer;">可视化渲染</button>' +
                             '<button type="button" class="round-book-lis-pacs-extended" style="height:34px;border:1px solid #f59e0b;border-radius:5px;background:#fffbeb;color:#92400e;padding:0 15px;cursor:pointer;">扩展LIS基线数据</button>' +
+                            '<button type="button" class="round-book-lis-pacs-blood-glucose" style="height:34px;border:1px solid #86cfa7;border-radius:5px;background:#f0fdf4;color:#166534;padding:0 15px;cursor:pointer;">血糖谱基线数据</button>' +
                         '</div>' +
                         '<button type="button" class="round-book-lis-pacs-cancel" style="height:34px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#475569;padding:0 16px;cursor:pointer;">关闭</button>' +
                     '</div>' +
@@ -49312,6 +49904,7 @@
         const copyPreviewButton = layer.querySelector('.round-book-lis-pacs-copy-preview');
         const visualButton = layer.querySelector('.round-book-lis-pacs-visual');
         const extendedButton = layer.querySelector('.round-book-lis-pacs-extended');
+        const bloodGlucoseButton = layer.querySelector('.round-book-lis-pacs-blood-glucose');
 
         function setStatus(message, type) {
             status.textContent = message || '';
@@ -49342,46 +49935,15 @@
                 : '完整全项目基线';
             const text = String(rawTextarea.value || '').trim();
             if (!text) {
-                const currentRecord =
-                    modal._roundBookStore.records[recordKey];
-                const extendedText = roundBookPlain(
-                    currentRecord && currentRecord.baselineExtendedLisText
-                );
-                if (
-                    extendedText &&
-                    roundBookMergeExtendedLisBaselineEnabled(modal)
-                ) {
-                    if (
-                        preprocess.checked &&
-                        !roundBookMergeExtendedLisSummaryTitleEnabled(modal)
-                    ) {
-                        previewTextarea.value =
-                            '【扩展LIS程序摘要】\n' +
-                            roundBookExtendedLisOutput(
-                                extendedText,
-                                true,
-                                false
-                            );
-                    } else {
-                        previewTextarea.value = roundBookExtendedLisOutput(
-                            extendedText,
-                            preprocess.checked
-                        );
-                    }
-                    if (showError) {
-                        setStatus(
-                            '当前尚无HIS LIS/PACS主基线；已按“合并基线数据”显示扩展LIS基线。',
-                            'normal'
-                        );
-                    }
-                } else {
+                try {
+                    const currentRecord = modal._roundBookStore.records[recordKey];
+                    previewTextarea.value = roundBookLisPacsOutputWithExtended(
+                        roundBookBloodGlucoseSupplementalLisData(currentRecord), currentRecord, preprocess.checked,
+                        roundBookMergeExtendedLisBaselineEnabled(modal), roundBookMergeExtendedLisSummaryTitleEnabled(modal));
+                    if (showError) setStatus(previewTextarea.value ? '已显示当前患者保存的补充基线。' : '尚无基线，请调用LIS/PACS或血糖谱接口。', 'normal');
+                } catch (error) {
                     previewTextarea.value = '';
-                    if (showError) {
-                        setStatus(
-                            '尚无基线；点击“重新调用LIS/PACS接口”读取入院日至当天数据。',
-                            'normal'
-                        );
-                    }
+                    if (showError) setStatus('实时预览失败：' + error.message, 'error');
                 }
                 return null;
             }
@@ -49662,7 +50224,8 @@
                 preprocessViewButton,
                 copyPreviewButton,
                 visualButton,
-                extendedButton
+                extendedButton,
+                bloodGlucoseButton
             ].forEach(function (button) {
                 button.disabled = true;
             });
@@ -49694,6 +50257,7 @@
                             result.extendedLisInterfaceResult.itemCount +
                             '项。'
                         : '') +
+                    (result.bloodGlucoseInterfaceResult ? ' 血糖谱接口同步' + result.bloodGlucoseInterfaceResult.count + '条记录。' : '') +
                     (result.warnings.length
                         ? '部分提示：' + result.warnings.join('；')
                         : '当前列已按所选模式写入。'),
@@ -49718,7 +50282,9 @@
                     copyRawButton,
                     preprocessViewButton,
                     copyPreviewButton,
-                    visualButton
+                    visualButton,
+                    extendedButton,
+                    bloodGlucoseButton
                 ].forEach(function (button) {
                     button.disabled = false;
                 });
@@ -50514,6 +51080,11 @@
             }
         });
 
+        bloodGlucoseButton.addEventListener('click', function () {
+            try { roundBookOpenBloodGlucoseBaselineData(modal, recordKey, layer, renderBaseline); }
+            catch (error) { setStatus('打开血糖谱基线失败：' + error.message, 'error'); }
+        });
+
         visualButton.addEventListener('click', function () {
             try {
                 const currentRecord = modal._roundBookStore.records[recordKey];
@@ -50528,30 +51099,13 @@
                     String(rawTextarea.value || '').trim();
                 const data = rawText
                     ? parseEditor()
-                    : {
-                        version: 1,
-                        range: {
-                            label:
-                                roundBookPlain(
-                                    currentRecord.baselineLisPacsRange
-                                ) || '仅扩展LIS基线'
-                        },
-                        lis: {
-                            orderCount: 0,
-                            reportCount: 0,
-                            failedCount: 0,
-                            reports: []
-                        },
-                        pacs: {
-                            count: 0,
-                            orders: []
-                        }
-                    };
+                    : roundBookBloodGlucoseSupplementalLisData(currentRecord);
                 if (
                     !rawText &&
                     !roundBookPlain(
                         currentRecord.baselineExtendedLisText
-                    )
+                    ) &&
+                    !roundBookPlain(currentRecord.baselineBloodGlucoseText)
                 ) {
                     throw new Error('当前没有可视化的LIS/PACS或扩展LIS基线');
                 }
@@ -52440,19 +52994,22 @@
             );
             return {
                 callExtendedLis: Boolean(parsed && parsed.callExtendedLis === true),
+                callBloodGlucose: Boolean(parsed && parsed.callBloodGlucose === true),
                 mergeSummaryTitle:
                     parsed && parsed.mergeSummaryTitle !== undefined
                         ? parsed.mergeSummaryTitle !== false
                         : true
             };
         } catch (error) {
-            return { callExtendedLis: false, mergeSummaryTitle: true };
+            return { callExtendedLis: false, callBloodGlucose: false, mergeSummaryTitle: true };
         }
     }
 
     function baselineDataSaveExtendedLisOptions(value) {
         const normalized = {
             callExtendedLis: Boolean(value && value.callExtendedLis === true),
+            callBloodGlucose: value && value.callBloodGlucose !== undefined
+                ? value.callBloodGlucose === true : baselineDataLoadExtendedLisOptions().callBloodGlucose,
             mergeSummaryTitle:
                 value && value.mergeSummaryTitle !== undefined
                     ? value.mergeSummaryTitle !== false
@@ -53800,6 +54357,9 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_VITAL_VISUAL_MODAL_ID} 
             section._baselineLisPacsData = null;
             section._baselineExtendedLisText = '';
             section._baselineExtendedLisResult = null;
+            section._baselineBloodGlucoseText = '';
+            section._baselineBloodGlucoseResult = null;
+            section._baselineLisSourcePrefix = '';
             section._baselineOrderResult = null;
             section._baselineVitalData = null;
             section.querySelectorAll('.baseline-data-output').forEach(function (output) {
@@ -53864,10 +54424,13 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_VITAL_VISUAL_MODAL_ID} 
             callExtended.checked &&
             roundBookPlain(section._baselineExtendedLisText)
         );
+        const callBloodGlucose = section.querySelector('[data-baseline-lis-call-blood-glucose]');
+        const includeBloodGlucose = Boolean(callBloodGlucose && callBloodGlucose.checked && section._baselineBloodGlucoseText);
         const outputRecord = Object.assign({}, record || {}, {
             baselineExtendedLisText: includeExtended
                 ? section._baselineExtendedLisText
-                : ''
+                : '',
+            baselineBloodGlucoseText: includeBloodGlucose ? section._baselineBloodGlucoseText : ''
         });
         output.value = baselineDataPatientPrefix(
             record,
@@ -53876,14 +54439,17 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_VITAL_VISUAL_MODAL_ID} 
             (includeExtended
                 ? '已合并扩展LIS接口结果；'
                 : '未合并扩展LIS；') +
+            (includeBloodGlucose ? '血糖谱按日提取带↑/↓的异常值，正常日显示无异常；' : '') +
             '未调用AI'
         ) + roundBookLisPacsOutputWithExtended(
             data,
             outputRecord,
             true,
             includeExtended,
-            Boolean(mergeSummaryTitle && mergeSummaryTitle.checked)
+            Boolean(mergeSummaryTitle && mergeSummaryTitle.checked),
+            includeBloodGlucose
         );
+        baselineDataRefreshLisBloodGlucoseSource(modal);
         baselineDataSetResultTitle(modal, 'lisPacs', '程序预处理结果');
         const copy = section.querySelector('[data-baseline-copy="result"]');
         if (copy) copy.disabled = !String(output.value || '').trim();
@@ -54199,6 +54765,10 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_LIS_PACS_VISUAL_MODAL_I
                     ? roundBookPlain(section._baselineExtendedLisText)
                     : ''
             );
+        const bloodGlucoseCheckbox = section && section.querySelector('[data-baseline-lis-call-blood-glucose]');
+        const bloodGlucoseText = directData ? roundBookPlain(record.baselineBloodGlucoseText)
+            : (bloodGlucoseCheckbox && bloodGlucoseCheckbox.checked ? roundBookPlain(section._baselineBloodGlucoseText) : '');
+        const bloodGlucoseHtml = baselineDataBloodGlucoseVisualHtml(bloodGlucoseText, record);
         const extendedLis = roundBookParseExtendedLisBaseline(
             extendedLisText
         );
@@ -54298,6 +54868,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_LIS_PACS_VISUAL_MODAL_I
                             '</section>'
                             : ''
                     ) +
+                    bloodGlucoseHtml +
                     '<section class="lis-pacs-visual-section">' +
                         '<div class="lis-pacs-visual-section-title"><span>金域申请项目</span></div>' +
                         '<div class="lis-pacs-visual-note">按当前住院号及入院日至当天读取金域申请目录。此处展示申请项目及上传状态。</div>' +
@@ -54322,7 +54893,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_LIS_PACS_VISUAL_MODAL_I
                         '</div>' +
                     '</section>' +
                 '</div>' +
-                '<div class="lis-pacs-visual-footer">只读可视化：结果来自当前窗口提供的LIS/PACS结构化基线数据。异常方向沿用现有标志/参考范围程序判断；不调用AI，不修改原始JSON，不写回查房本、病历或HIS。</div>' +
+                '<div class="lis-pacs-visual-footer">只读可视化：结果来自当前窗口提供的LIS/PACS结构化基线数据。LIS异常方向沿用现有标志/参考范围，血糖谱按约定范围逐项标记↑/↓并显示完整基线；不调用AI，不修改原始JSON，不写回查房本、病历或HIS。</div>' +
             '</div>';
         document.body.appendChild(layer);
         const close = function () {
@@ -55538,6 +56109,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
                 ) + readable;
                 sourceOutput._baselineReadableText = sourceOutput.value;
                 sourceOutput._baselineRawText = result.text;
+                section._baselineLisSourcePrefix = sourceOutput.value.slice(0, sourceOutput.value.length - readable.length);
                 sourceOutput.dataset.viewMode = 'readable';
                 const rawButton = section.querySelector(
                     '[data-baseline-action="toggle-raw"]'
@@ -55581,10 +56153,33 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
                             String(error && (error.message || error) || '读取失败');
                     }
                 }
+                const bloodGlucoseCheckbox = section.querySelector('[data-baseline-lis-call-blood-glucose]');
+                let bloodGlucoseMessage = '';
+                let bloodGlucoseWarning = '';
+                section._baselineBloodGlucoseText = '';
+                section._baselineBloodGlucoseResult = null;
+                record.baselineBloodGlucoseText = '';
+                if (bloodGlucoseCheckbox && bloodGlucoseCheckbox.checked) {
+                    baselineDataThrowIfAborted(modal);
+                    try {
+                        const glucoseResult = await roundBookReadBloodGlucoseInterface(record, modal);
+                        baselineDataThrowIfAborted(modal);
+                        section._baselineBloodGlucoseText = glucoseResult.text;
+                        section._baselineBloodGlucoseResult = glucoseResult;
+                        record.baselineBloodGlucoseText = glucoseResult.text;
+                        bloodGlucoseMessage = '；血糖谱' + glucoseResult.count + '条记录';
+                        if (glucoseResult.warnings.length) bloodGlucoseWarning = glucoseResult.warnings.join('；');
+                    } catch (error) {
+                        if (modal._roundBookAbortRequested) throw error;
+                        bloodGlucoseWarning = '血糖谱接口：' + String(error && error.message || error);
+                    }
+                }
+                baselineDataThrowIfAborted(modal);
                 baselineDataEnableSectionTransforms(section, true);
                 baselineDataApplyLisProgramPreprocess(modal);
                 const allWarnings = (result.warnings || []).slice();
                 if (extendedWarning) allWarnings.push(extendedWarning);
+                if (bloodGlucoseWarning) allWarnings.push(bloodGlucoseWarning);
                 baselineDataSetSectionStatus(
                     modal,
                     type,
@@ -55592,7 +56187,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
                         '；LIS成功报告' + result.lisReportCount + '份' +
                         (result.lisFailedCount ? '，未完整提取' + result.lisFailedCount + '份' : '') +
                         '；PACS申请' + result.pacsCount + '条；PACS报告' + (result.pacsReportCount || 0) + '份；金域申请' + result.kingmedCountLabel +
-                        extendedMessage +
+                        extendedMessage + bloodGlucoseMessage +
                         '；右侧已按查房本同一算法完成程序预处理。' +
                         (allWarnings.length ? ' 提示：' + allWarnings.join('；') : ''),
                     allWarnings.length ? 'warn' : 'ok'
@@ -55796,6 +56391,10 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
                     '<input type="checkbox" data-baseline-lis-call-extended style="margin-top:2px;">' +
                     '<span><b>调用扩展LIS接口</b>（勾选后点击“提取LIS/PACS”时，同时按当前住院号调用赛雅特公网LIS；扩展结果只合并进入右侧程序预处理和可视化，不写回查房本。）</span>' +
                 '</label>' +
+                '<label class="baseline-data-lis-blood-glucose-option" style="display:flex;align-items:flex-start;gap:7px;margin-top:7px;padding:7px 9px;border:1px solid #86cfa7;border-radius:5px;background:#f0fdf4;color:#166534;font-size:12px;line-height:1.5;cursor:pointer;">' +
+                    '<input type="checkbox" data-baseline-lis-call-blood-glucose style="margin-top:2px;">' +
+                    '<span><b>调用血糖谱接口</b>（勾选后点击“提取LIS/PACS”，按当前住院号读取本次住院血糖谱；完整测值及拒测等原始状态显示在左侧基线和可视化，右侧按日提取带↑/↓的异常值，正常日显示“无异常”，不调用AI。）</span>' +
+                '</label>' +
                 '<label class="baseline-data-lis-summary-option" style="display:flex;align-items:flex-start;gap:7px;margin-top:7px;padding:7px 9px;border:1px solid #f5d08a;border-radius:5px;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.5;cursor:pointer;">' +
                     '<input type="checkbox" data-baseline-lis-merge-summary-title style="margin-top:2px;">' +
                     '<span><b>合并摘要标题</b>（勾选：扩展LIS摘要直接并入【LIS程序摘要】；取消：单独生成【扩展LIS程序摘要】。仅“调用扩展LIS接口”勾选时可用。）</span>' +
@@ -55910,7 +56509,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
     ${baselineDataCreateSection(
         'lisPacs',
         'LIS/PACS',
-        '“可视化渲染”可在二级视窗以标准化验单表格查看LIS完整项目并突出异常结果，PACS按申请项目清晰展示；可选同时按住院号调用赛雅特扩展LIS并合并到右侧程序摘要/可视化；左侧仍保留院内LIS/PACS完整基线；全程不调用AI。'
+        '“可视化渲染”可在二级视窗以标准化验单表格查看LIS完整项目并突出异常结果，PACS按申请项目清晰展示；可选同时按住院号调用赛雅特扩展LIS、8997血糖谱；血糖谱完整测值并入左侧与可视化，右侧仅保留↑/↓异常值；左侧仍保留院内LIS/PACS完整基线；全程不调用AI。'
     )}
     ${baselineDataCreateSection(
         'orders',
@@ -56114,6 +56713,24 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
                         : '已关闭“合并摘要标题”：扩展LIS异常摘要将单独显示【扩展LIS程序摘要】。',
                     'ok'
                 );
+            });
+        }
+
+        const baselineLisCallBloodGlucose = modal.querySelector('[data-baseline-lis-call-blood-glucose]');
+        if (baselineLisCallBloodGlucose) {
+            baselineLisCallBloodGlucose.checked = baselineDataLoadExtendedLisOptions().callBloodGlucose;
+            baselineLisCallBloodGlucose.addEventListener('change', function () {
+                const options = baselineDataLoadExtendedLisOptions();
+                options.callBloodGlucose = baselineLisCallBloodGlucose.checked;
+                baselineDataSaveExtendedLisOptions(options);
+                const section = baselineDataSection(modal, 'lisPacs');
+                if (section && section._baselineLisPacsData) {
+                    try { baselineDataApplyLisProgramPreprocess(modal); }
+                    catch (error) { baselineDataSetSectionStatus(modal, 'lisPacs', '血糖谱摘要刷新失败：' + error.message, 'error'); return; }
+                }
+                baselineDataSetSectionStatus(modal, 'lisPacs', baselineLisCallBloodGlucose.checked
+                    ? (section && section._baselineBloodGlucoseText ? '已合并当前血糖谱；完整基线、异常摘要及可视化已更新。' : '已启用“调用血糖谱接口”；请点击“提取LIS/PACS”读取。')
+                    : '已关闭血糖谱合并；原已读取数据在当前窗口保留，可重新勾选恢复。', 'ok');
             });
         }
 
@@ -62764,7 +63381,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
      ******************************************************************/
 
     const SUITE_BACKUP_SCRIPT_VERSION =
-        "12.34.124.23";
+        "12.34.124.28";
 
     const SUITE_BACKUP_ADAPTER_KEY =
         "patient";
@@ -63023,8 +63640,8 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
             "// ==UserScript==",
             "// @name         智慧医疗病案首页－自动填写患者信息",
             "// @namespace    http://tampermonkey.net/",
-            "// @version      12.34.124.23",
-            "// @description  v12.34.124.23：可视化底部说明恢复直接显示，移除展开/折叠按钮；保留ICD-10诊断预测、筛选规则及其余功能",
+            "// @version      12.34.124.28",
+            "// @description  v12.34.124.28：修复LIS分页回传与晚注入会话恢复；血糖谱兼容Windows本机路由诊断；保留掌上血糖谱与其余功能",
             "// @match        *://11.12.199.244:8003/*",
             "// @match        *://11.12.199.5:8003/*",
             "// @match        *://11.12.199.244:8000/*",
@@ -63032,6 +63649,8 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
             "// @match        https://lis.seamaty.net/*",
             "// @match        http://11.12.199.3:8996/attend/attendingPhysician*",
             "// @match        http://11.12.199.3:8996/attend/patientQuery*",
+            "// @match        http://11.12.199.3:8996/attend/XtpclMeasure*",
+            "// @match        http://11.12.199.3:8996/attend/xtpclMeasure*",
             "// @grant        GM_xmlhttpRequest",
             "// @grant        GM_getValue",
             "// @grant        GM_setValue",
@@ -63145,7 +63764,7 @@ html[data-medical-suite-flex-modal="1"] #${BASELINE_DATA_ORDER_VISUAL_MODAL_ID} 
             role:
                 'business',
             fileName:
-                "智慧医疗病案首页－自动填写患者信息_v12.34.124.23_自定义医嘱共享配置.user.js",
+                "智慧医疗病案首页－自动填写患者信息_v12.34.124.28_血糖谱无测值日期简写.user.js",
             exportSource:
                 suiteBackupSelfSourceText
         };

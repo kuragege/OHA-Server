@@ -37,7 +37,7 @@
     {
       "name": "patient-info",
       "displayName": "智慧医疗病案首页－自动填写患者信息",
-      "version": "12.34.124.23",
+      "version": "12.34.124.28",
       "file": "patient-info.js",
       "enabled": true,
       "roles": [
@@ -51,7 +51,8 @@
         "*://11.12.199.5:8000/*",
         "https://lis.seamaty.net/*",
         "http://11.12.199.3:8996/attend/attendingPhysician*",
-        "http://11.12.199.3:8996/attend/patientQuery*"
+        "http://11.12.199.3:8996/attend/patientQuery*",
+        "http://11.12.199.3:8996/*"
       ],
       "runAt": "document-start",
       "grants": [
@@ -78,13 +79,13 @@
       "priority": 100,
       "channel": "stable",
       "userControllable": true,
-      "hash": "sha256:dea91678d8977f7cb08b7c872a04a25d1865427d0849d9ff688509a686c83d8b",
+      "hash": "sha256:d6bac162e44dfe0ee0d2a3b2e8700ed8819a6619644dc4cad9f18fcd75c55471",
       "defaultUserEnabled": false
     },
     {
       "name": "inpatient-info",
       "displayName": "智慧医疗病案首页－自动填写住院信息",
-      "version": "2.41.88",
+      "version": "2.41.91",
       "file": "inpatient-info.js",
       "enabled": true,
       "roles": [
@@ -96,7 +97,8 @@
         "*://11.12.199.5:8003/*",
         "*://11.12.199.244:8000/*",
         "*://11.12.199.5:8000/*",
-        "https://lis.seamaty.net/*"
+        "https://lis.seamaty.net/*",
+        "http://11.12.199.3:8996/*"
       ],
       "runAt": "document-start",
       "grants": [
@@ -113,6 +115,7 @@
         "11.12.199.244",
         "11.12.199.5",
         "11.12.199.2",
+        "11.12.199.3",
         "lis.seamaty.net"
       ],
       "dependencies": [
@@ -121,7 +124,7 @@
       "priority": 110,
       "channel": "stable",
       "userControllable": true,
-      "hash": "sha256:cbd8c3c8ad0ee9b8b692e776f7da4540e287ad260206eb16a50a5aced84c6d7d",
+      "hash": "sha256:18267948136a4d64408bc5e1da62d9a5ba1f1ff40e35723a452a4a64c7dd62b1",
       "defaultUserEnabled": false
     },
     {

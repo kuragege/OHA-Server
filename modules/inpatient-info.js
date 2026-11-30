@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         智慧医疗病案首页－自动填写住院信息
 // @namespace    http://tampermonkey.net/
-// @version      2.41.88
-// @description  v2.41.88：自定义病程规则新增副主任医师姓名，与主任医师姓名互斥；同步切换当前提示词及日期规划中的姓名和职称；保留其余功能
+// @version      2.41.91
+// @description  v2.41.91：修复LIS分页回传与晚注入会话恢复；血糖谱兼容Windows本机路由诊断；保留其余功能
 // @match        *://11.12.199.244:8003/*
 // @match        *://11.12.199.5:8003/*
 // @match        *://11.12.199.244:8000/*
 // @match        *://11.12.199.5:8000/*
 // @match        https://lis.seamaty.net/*
+// @match        http://11.12.199.3:8996/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -19,6 +20,7 @@
 // @connect      11.12.199.244
 // @connect      11.12.199.5
 // @connect      11.12.199.2
+// @connect      11.12.199.3
 // @connect      lis.seamaty.net
 // @run-at       document-start
 // ==/UserScript==
@@ -31,6 +33,78 @@
      * v2.41.49：医嘱缓存写入三个筛选选项及待审核数量；旧缓存缺失状态
      * 显示“未记录”，状态提示明确指向缓存提取时而非当前勾选。
      */
+
+    /* v2.41.91：住院信息脚本独立捕获8997认证，不依赖其他脚本的GM存储。 */
+    const INPATIENT_BLOOD_GLUCOSE_AUTH_GM_KEY = 'medicalInpatientBloodGlucoseAuthV1';
+    const INPATIENT_BLOOD_GLUCOSE_API_URL =
+        'http://11.12.199.3:8997/hospitalApi/api/xtpcl/getByMrid/';
+
+    function inpatientBloodGlucoseReadAuth() {
+        try {
+            const raw = GM_getValue(INPATIENT_BLOOD_GLUCOSE_AUTH_GM_KEY, null);
+            const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            return value && typeof value === 'object' ? value : null;
+        } catch (error) { return null; }
+    }
+
+    function inpatientBloodGlucoseCaptureAuth(url, headers) {
+        try {
+            const request = new URL(String(url || ''), 'http://11.12.199.3:8996/');
+            if (request.hostname !== '11.12.199.3' || request.port !== '8997' ||
+                !/^\/hospitalApi\/api\/(?:patient\/page|xtpcl\/getByMrid\/[^/]+)\/?$/i.test(request.pathname)) return false;
+            let token = '';
+            if (headers && typeof headers.forEach === 'function') {
+                headers.forEach(function (value, key) { if (String(key).toLowerCase() === 'token') token = String(value || '').trim(); });
+            } else if (Array.isArray(headers)) {
+                headers.forEach(function (item) { if (Array.isArray(item) && String(item[0]).toLowerCase() === 'token') token = String(item[1] || '').trim(); });
+            } else if (headers && typeof headers === 'object') {
+                Object.keys(headers).forEach(function (key) { if (key.toLowerCase() === 'token') token = String(headers[key] || '').trim(); });
+            }
+            if (!token) return false;
+            GM_setValue(INPATIENT_BLOOD_GLUCOSE_AUTH_GM_KEY, { token: token, capturedAt: Date.now() });
+            return true;
+        } catch (error) { return false; }
+    }
+
+    function inpatientBloodGlucoseInitAuthBridge() {
+        let page = window;
+        try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow) page = unsafeWindow; } catch (error) {}
+        const Xhr = page.XMLHttpRequest;
+        if (Xhr && Xhr.prototype && !Xhr.prototype.__inpatientBloodGlucoseAuthV1) {
+            const open = Xhr.prototype.open, header = Xhr.prototype.setRequestHeader, send = Xhr.prototype.send;
+            Xhr.prototype.open = function (method, url) {
+                this.__inpatientGlucoseUrl = String(url || '');
+                this.__inpatientGlucoseHeaders = {};
+                return open.apply(this, arguments);
+            };
+            Xhr.prototype.setRequestHeader = function (name, value) {
+                this.__inpatientGlucoseHeaders = this.__inpatientGlucoseHeaders || {};
+                this.__inpatientGlucoseHeaders[String(name)] = String(value);
+                return header.apply(this, arguments);
+            };
+            Xhr.prototype.send = function () {
+                inpatientBloodGlucoseCaptureAuth(this.__inpatientGlucoseUrl, this.__inpatientGlucoseHeaders);
+                return send.apply(this, arguments);
+            };
+            Xhr.prototype.__inpatientBloodGlucoseAuthV1 = true;
+        }
+        if (typeof page.fetch === 'function' && !page.fetch.__inpatientBloodGlucoseAuthV1) {
+            const nativeFetch = page.fetch;
+            const wrapped = function (input, init) {
+                const options = init || {};
+                inpatientBloodGlucoseCaptureAuth(typeof input === 'string' ? input : input && input.url,
+                    options.headers || input && input.headers);
+                return nativeFetch.apply(this, arguments);
+            };
+            wrapped.__inpatientBloodGlucoseAuthV1 = true;
+            page.fetch = wrapped;
+        }
+    }
+
+    if (location.hostname === '11.12.199.3' && location.port === '8996') {
+        inpatientBloodGlucoseInitAuthBridge();
+        return;
+    }
 
     const INPATIENT_EXTENDED_LIS_AUTH_GM_KEY =
         'medicalInpatientExtendedLisSeamatyAuthV1';
@@ -202,206 +276,236 @@
         const params = new URLSearchParams(location.search || '');
         const barcode = String(params.get('barcode') || '').trim();
         const taskId = String(params.get('ohaInpatientLisTask') || '').trim();
-        const parentOrigin = location.protocol + '//' +
-            location.hostname + ':8003';
-        let lastDomSignature = '';
+        if (!barcode || !taskId || window.parent === window) return;
         let pageWindow = window;
-        try {
-            if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
-                pageWindow = unsafeWindow;
-            }
-        } catch (error) {
-            pageWindow = window;
+        try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow) pageWindow = unsafeWindow; } catch (error) {}
+        const origin = location.protocol + '//' + location.hostname + ':8003';
+        const pages = new Map(), viewers = new Set();
+        const MAX_PAGES = 100;
+        let session = '', expected = 0, running = false, stopped = false, rendering = false;
+        let lastDom = '', scanTimer = 0, collectTimer = 0, lifetimeTimer = 0;
+        const nativeFetch = typeof pageWindow.fetch === 'function' ? pageWindow.fetch : null;
+
+        function text(value) { return String(value == null ? '' : value).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(); }
+        function post(type, items, extra) {
+            if (stopped) return;
+            const value = JSON.stringify(Object.assign({ type: 'OHA_INPATIENT_LIS_' + type, taskId: taskId,
+                barcode: barcode, items: items || [] }, extra || {}));
+            try { (pageWindow.parent || window.parent).postMessage(value, origin); }
+            catch (error) { try { window.parent.postMessage(value, origin); } catch (ignored) {} }
         }
-
-        /* 仅处理病程模块创建且携带任务标识的隐藏报告页。 */
-        if (!barcode || !taskId) return;
-
-        function normalizeCellText(value) {
-            return String(value == null ? '' : value)
-                .replace(/\u00a0/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-        }
-
-        function dedupeItems(items) {
-            const result = [];
-            const seen = new Set();
-            (Array.isArray(items) ? items : []).forEach(function (item) {
-                const key = [
-                    item.seq, item.code, item.name, item.value,
-                    item.unit, item.reference, item.flag
-                ].join('|');
-                if (seen.has(key)) return;
-                seen.add(key);
-                result.push(item);
+        function rows(root) {
+            const result = [], seen = new Set();
+            if (!root || !root.querySelectorAll) return result;
+            root.querySelectorAll('table tr').forEach(function (row) {
+                const cells = Array.from(row.children || []).filter(function (cell) { return cell.tagName === 'TD'; })
+                    .map(function (cell) { return text(cell.textContent); });
+                if (cells.length < 7 || !/^\d+$/.test(cells[0]) || cells.includes('项目名称')) return;
+                const item = { seq: cells[0], code: cells[1].replace(/\s+/g, ''), name: cells[2],
+                    value: cells[3], unit: cells[4], reference: cells[5], flag: cells[6] };
+                const key = JSON.stringify(item);
+                if (!seen.has(key)) { seen.add(key); result.push(item); }
             });
             return result;
         }
-
-        function parseRowsFromRoot(root) {
-            const result = [];
-            if (!root || !root.querySelectorAll) return result;
-            root.querySelectorAll('table tr').forEach(function (row) {
-                const cells = Array.from(row.children || [])
-                    .filter(function (cell) {
-                        return cell && cell.tagName === 'TD';
-                    })
-                    .map(function (cell) {
-                        return normalizeCellText(cell.textContent);
-                    });
-                if (cells.length < 7) return;
-                if (
-                    cells.includes('项目名称') ||
-                    cells.includes('参考值') ||
-                    cells.includes('标志') ||
-                    !/^\d+$/.test(cells[0])
-                ) return;
-                result.push({
-                    seq: cells[0],
-                    code: normalizeCellText(cells[1]).replace(/\s+/g, ''),
-                    name: cells[2],
-                    value: cells[3],
-                    unit: cells[4],
-                    reference: cells[5],
-                    flag: cells[6]
-                });
-            });
-            return dedupeItems(result);
-        }
-
-        function parseRowsFromHtml(raw) {
-            if (!raw) return [];
-            let html = String(raw);
-            try {
-                const parsed = JSON.parse(html);
-                if (typeof parsed === 'string') html = parsed;
-            } catch (error) {
-                // 原始响应本身即HTML时直接解析。
+        function parsePage(raw, index) {
+            let html = String(raw || '');
+            try { const parsed = JSON.parse(html); if (typeof parsed === 'string') html = parsed; } catch (error) {}
+            const metadata = html.match(/@ar\.page\.metadata\s*\{[^}]*pageindex\s*:\s*(\d+)/i);
+            if (metadata && Number(metadata[1]) !== index) throw new Error('报告分页索引不一致');
+            const documentValue = new DOMParser().parseFromString(html, 'text/html');
+            const items = rows(documentValue);
+            if (!metadata && !items.length && !documentValue.querySelector('.ar-report-viewer-page')) {
+                throw new Error('分页接口未返回可识别的报告页面');
             }
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            return parseRowsFromRoot(doc);
+            return items;
         }
-
-        function postItems(type, items, extra) {
-            if (!window.parent || window.parent === window) return;
-            window.parent.postMessage(
-                Object.assign({
-                    type: type,
-                    taskId: taskId,
-                    barcode: barcode,
-                    items: Array.isArray(items) ? items : []
-                }, extra || {}),
-                parentOrigin
-            );
+        function pageAddress(url) {
+            try {
+                const parsed = new URL(String(url || ''), location.href);
+                if (parsed.origin !== location.origin) return null;
+                const match = parsed.pathname.match(/^(.*\/api\/reporting\/view\/[^/]+)\/page\/(\d+)\/?$/i);
+                return match ? { base: parsed.origin + match[1], page: Number(match[2]) } : null;
+            } catch (error) { return null; }
         }
-
-        function captureReportPage(url, html, source) {
-            const textUrl = String(url || '');
-            if (!textUrl.includes('/api/reporting/view/')) return;
-            const match = textUrl.match(/\/page\/(\d+)/);
-            if (!match) return;
-            postItems(
-                'OHA_INPATIENT_LIS_REPORT_PAGE',
-                parseRowsFromHtml(html),
-                {
-                    page: Number(match[1]),
-                    source: source || 'network'
+        function count(value) {
+            const number = Number(value);
+            return Number.isInteger(number) && number > 0 ? number : 0;
+        }
+        function recoverSession() {
+            if (session || stopped) return;
+            try {
+                const performanceValue = pageWindow.performance || window.performance;
+                const entries = performanceValue && performanceValue.getEntriesByType('resource') || [];
+                for (let index = entries.length - 1; index >= 0; index -= 1) {
+                    const address = pageAddress(entries[index].name);
+                    if (!address) continue;
+                    session = address.base;
+                    schedule();
+                    return;
                 }
-            );
+            } catch (error) {}
+            document.querySelectorAll('iframe[src]').forEach(function (frame) {
+                if (session) return;
+                const address = pageAddress(frame.src);
+                if (address) { session = address.base; schedule(); }
+            });
         }
-
-        if (typeof pageWindow.fetch === 'function') {
-            const nativeFetch = pageWindow.fetch;
+        function discoverViewer() {
+            ['viewer', 'jsViewer', 'reportViewer', 'arViewer'].forEach(function (key) {
+                try { if (pageWindow[key] && typeof pageWindow[key].pageCount === 'function') viewers.add(pageWindow[key]); } catch (error) {}
+            });
+            try {
+                const api = pageWindow.GrapeCity && pageWindow.GrapeCity.ActiveReports && pageWindow.GrapeCity.ActiveReports.JSViewer;
+                if (api && typeof api.create === 'function' && !api.create.__ohaLisPageCapture) {
+                    const original = api.create;
+                    const wrapped = function () { const viewer = original.apply(this, arguments); if (viewer) viewers.add(viewer); return viewer; };
+                    wrapped.__ohaLisPageCapture = true;
+                    api.create = wrapped;
+                }
+            } catch (error) {}
+            viewers.forEach(function (viewer) {
+                try { expected = Math.max(expected, count(viewer.pageCount())); } catch (error) {}
+            });
+            // The toolbar's "1 / 2" is outside the actual report pages, tables and dates.
+            document.querySelectorAll('[role="toolbar"] span, [role="toolbar"] div, #viewerContainer span').forEach(function (node) {
+                if (node.children.length > 2 || node.closest('.ar-report-viewer-page') || node.closest('table')) return;
+                const match = text(node.textContent).match(/^\d+\s*\/\s*(\d+)$/);
+                if (match) expected = Math.max(expected, count(match[1]));
+            });
+        }
+        function captureMetadata(url, raw) {
+            if (!/\/api\/reporting\//i.test(String(url || '')) || /\/page\/\d+/i.test(String(url || ''))) return;
+            let value;
+            try { value = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (error) { return; }
+            let announced = 0, terminal = false, pending = false, definitiveTotal = false;
+            function visit(object, depth) {
+                if (!object || typeof object !== 'object' || depth > 5) return;
+                Object.keys(object).forEach(function (key) {
+                    const item = object[key], normalized = key.toLowerCase().replace(/[_-]/g, '');
+                    if (['pagecount','totalpages','totalpagecount'].includes(normalized)) {
+                        announced = Math.max(announced, count(item));
+                        if (normalized !== 'pagecount' && count(item)) definitiveTotal = true;
+                    }
+                    if (['isrendering','isprocessing'].includes(normalized) && typeof item === 'boolean') {
+                        if (item) pending = true; else terminal = true;
+                    }
+                    if (['complete','completed','iscomplete','iscompleted'].includes(normalized) && item === true) terminal = true;
+                    if (['status','state'].includes(normalized) && typeof item === 'string') {
+                        if (/^(rendering|processing|inprogress|running)$/i.test(item)) pending = true;
+                        if (/^(complete|completed|ready|done|finished)$/i.test(item)) terminal = true;
+                    }
+                    if (item && typeof item === 'object') visit(item, depth + 1);
+                });
+            }
+            visit(value, 0);
+            if (pending) rendering = true;
+            else if (terminal) rendering = false;
+            // A rendering progress pageCount can still grow. Only a final total confirms completion.
+            if (!pending && (terminal || definitiveTotal)) expected = Math.max(expected, announced);
+        }
+        function capturePage(url, raw) {
+            const address = pageAddress(url);
+            if (!address) return;
+            if (session && session !== address.base) return;
+            session = address.base;
+            try {
+                const items = parsePage(raw, address.page);
+                pages.set(address.page, items);
+                post('REPORT_PAGE', items, { page: address.page });
+            } catch (error) {
+                post('REPORT_STATE', [], { state: 'collecting', error: error.message });
+            }
+            schedule();
+        }
+        async function readPage(index) {
+            if (!nativeFetch) throw new Error('当前查看器不支持分页请求');
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timeout = window.setTimeout(function () { if (controller) controller.abort(); }, 10000);
+            try {
+                const response = await nativeFetch.call(pageWindow, session + '/page/' + index, {
+                    method: 'GET', credentials: 'include', cache: 'no-store',
+                    headers: { Accept: 'application/json' }, signal: controller ? controller.signal : undefined
+                });
+                if (response.status < 200 || response.status >= 300) throw new Error('第' + (index + 1) + '页HTTP ' + response.status);
+                const raw = await response.text();
+                const items = parsePage(raw, index);
+                pages.set(index, items);
+                post('REPORT_PAGE', items, { page: index });
+            } finally { window.clearTimeout(timeout); }
+        }
+        function schedule() {
+            if (running || stopped || !session || collectTimer) return;
+            post('REPORT_STATE', [], { state: 'collecting', expectedPageCount: expected });
+            collectTimer = window.setTimeout(function () { collectTimer = 0; collect(); }, 600);
+        }
+        async function collect() {
+            if (running || stopped) return;
+            running = true;
+            let errorText = '', complete = false;
+            try {
+                discoverViewer();
+                for (let index = 0; index < MAX_PAGES && !stopped; index += 1) {
+                    discoverViewer();
+                    if (expected && index >= expected && !rendering) { complete = true; break; }
+                    if (!pages.has(index)) {
+                        let error = null;
+                        for (let attempt = 0; attempt < 2; attempt += 1) {
+                            try { await readPage(index); error = null; break; }
+                            catch (failure) { error = failure; await new Promise(function (resolve) { window.setTimeout(resolve, 250); }); discoverViewer(); }
+                        }
+                        if (error) { errorText = error.message; break; }
+                    }
+                }
+                discoverViewer();
+                if (expected > 0 && expected <= MAX_PAGES && !rendering) {
+                    complete = Array.from({ length: expected }, function (_, index) { return index; }).every(function (index) { return pages.has(index); });
+                }
+                if (!complete && !errorText) errorText = expected > MAX_PAGES ? '报告页数超过' + MAX_PAGES + '页上限' : '未确认报告总页数或报告尚未完成渲染';
+            } catch (error) { errorText = error.message; }
+            if (!stopped) post('REPORT_STATE', [], { state: complete ? 'complete' : 'partial', expectedPageCount: expected,
+                loadedPages: Array.from(pages.keys()).sort(function (a,b) { return a-b; }), error: complete ? '' : errorText });
+            running = false;
+        }
+        if (nativeFetch) {
             pageWindow.fetch = function () {
                 const args = arguments;
                 return nativeFetch.apply(this, args).then(function (response) {
-                    try {
-                        const request = args[0];
-                        const url = response.url ||
-                            (typeof request === 'string'
-                                ? request
-                                : request && request.url || '');
-                        if (
-                            String(url).includes('/api/reporting/view/') &&
-                            /\/page\/\d+/.test(String(url))
-                        ) {
-                            response.clone().text().then(function (html) {
-                                captureReportPage(url, html, 'fetch');
-                            }).catch(function () {});
-                        }
-                    } catch (error) {
-                        // DOM扫描仍会兜底。
+                    const input = args[0], url = response.url || (typeof input === 'string' ? input : input && input.url || '');
+                    if (/\/api\/reporting\//i.test(String(url)) && response.status >= 200 && response.status < 300) {
+                        response.clone().text().then(function (raw) { captureMetadata(url, raw); capturePage(url, raw); }).catch(function () {});
                     }
                     return response;
                 });
             };
         }
-
-        const pageXhr = pageWindow.XMLHttpRequest || XMLHttpRequest;
-        const nativeOpen = pageXhr.prototype.open;
-        const nativeSend = pageXhr.prototype.send;
-        pageXhr.prototype.open = function (method, url) {
-            this.__roundBookLisUrl = String(url || '');
-            return nativeOpen.apply(this, arguments);
-        };
-        pageXhr.prototype.send = function () {
-            this.addEventListener('load', function () {
-                try {
-                    const url = this.responseURL ||
-                        this.__roundBookLisUrl || '';
-                    if (
-                        !String(url).includes('/api/reporting/view/') ||
-                        !/\/page\/\d+/.test(String(url))
-                    ) return;
-                    let html = '';
-                    try {
-                        html = this.responseText || '';
-                    } catch (error) {}
-                    captureReportPage(url, html, 'xhr');
-                } catch (error) {
-                    // DOM扫描仍会兜底。
-                }
-            });
-            return nativeSend.apply(this, arguments);
-        };
-
-        function scanRenderedDom() {
-            try {
-                const root = document.querySelector('#viewerContainer') ||
-                    document.body;
-                const items = parseRowsFromRoot(root);
-                if (!items.length) return;
+        const Xhr = pageWindow.XMLHttpRequest;
+        if (Xhr && Xhr.prototype) {
+            const open = Xhr.prototype.open, send = Xhr.prototype.send;
+            Xhr.prototype.open = function (method, url) { this.__ohaLisAllPagesUrl = String(url || ''); return open.apply(this, arguments); };
+            Xhr.prototype.send = function () {
+                this.addEventListener('load', function () {
+                    if (this.status < 200 || this.status >= 300) return;
+                    try { const url = this.responseURL || this.__ohaLisAllPagesUrl; captureMetadata(url, this.responseText); capturePage(url, this.responseText); } catch (error) {}
+                });
+                return send.apply(this, arguments);
+            };
+        }
+        function scan() {
+            if (stopped) return;
+            discoverViewer();
+            recoverSession();
+            const items = rows(document.querySelector('#viewerContainer') || document.body);
+            if (items.length) {
                 const signature = JSON.stringify(items);
-                if (signature === lastDomSignature) return;
-                lastDomSignature = signature;
-                postItems(
-                    'OHA_INPATIENT_LIS_DOM_SNAPSHOT',
-                    items,
-                    { source: 'rendered-dom' }
-                );
-            } catch (error) {
-                // 单次DOM读取失败不停止后续扫描。
+                if (signature !== lastDom) { lastDom = signature; post('DOM_SNAPSHOT', items); }
             }
         }
-
-        function startDomScan() {
-            let count = 0;
-            const timer = window.setInterval(function () {
-                count += 1;
-                scanRenderedDom();
-                if (count >= 40) window.clearInterval(timer);
-            }, 500);
-            scanRenderedDom();
-        }
-
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', startDomScan, {
-                once: true
-            });
-        } else {
-            startDomScan();
-        }
+        post('REPORT_STATE', [], { state: 'ready' });
+        scan();
+        scanTimer = window.setInterval(scan, 300);
+        window.addEventListener('pagehide', function () { stopped = true; window.clearInterval(scanTimer); window.clearTimeout(collectTimer); window.clearTimeout(lifetimeTimer); });
+        lifetimeTimer = window.setTimeout(function () { window.clearInterval(scanTimer); }, 45000);
     }
 
     if (location.port === '8000') {
@@ -7584,6 +7688,15 @@ xxxx-xx-xx 08:30　　　　　　徐敬才主任医师查房记录
         function consume(report) {
             if (!report || !report.lines.length) return;
             let content = report.lines.join('\n').trim();
+            if (report.mode === 'bloodGlucose') {
+                const value = content.replace(/[（(][^）)]*[）)]\s*$/, '').trim();
+                if (value === '无异常') { add(report, '血糖谱', '无异常', 'normal', '血糖谱', true); return; }
+                value.split(/[，,；;\n]/).forEach(function (part) {
+                    const item = part.trim().match(/^(空腹|餐后|午餐前|午餐后|晚餐前|晚餐后|睡前|随机)([+-]?(?:\d+(?:\.\d+)?|\.\d+))([↑↓]?)$/);
+                    if (item) add(report, '血糖谱' + item[1], item[2] + item[3] + ' mmol/L', 'lab', '血糖谱', !item[3]);
+                });
+                return;
+            }
             if (!progressAuxiliaryHasResult(content)) return;
             if (report.mode === 'imaging' || /MRI|CT|DWI|超声|彩超|心电图|影像|X线/i.test(report.name)) {
                 if (/诊断意见[：:]/.test(content)) content = content.split(/诊断意见[：:]/).slice(1).join('；').split(/读取提示[：:]/)[0].trim();
@@ -7630,6 +7743,7 @@ xxxx-xx-xx 08:30　　　　　　徐敬才主任医师查房记录
                     flush(); inheritedDate = ''; inheritedTime = ''; heading = section[1];
                     if (/申请|三测|TPRBP|体温单/.test(heading)) mode = 'skip';
                     else if (/PACS.*(?:报告|摘要)|影像报告/.test(heading)) mode = 'imaging';
+                    else if (/^血糖谱(?:完整基线|程序摘要)$/.test(heading)) mode = 'bloodGlucose';
                     else if (/LIS.*(?:摘要|基线|结果)/.test(heading)) mode = 'lis';
                     else mode = resultWord.test(heading) ? 'manual' : (source.kind === 'manual' ? 'manual' : 'skip');
                     return;
@@ -7637,7 +7751,7 @@ xxxx-xx-xx 08:30　　　　　　徐敬才主任医师查房记录
                 if (mode === 'skip') return;
                 if (/^(?:接口查询|查询起止|提取时间|缓存时间|报告日期或回报时间不明|金域申请项目和PACS申请项目)/.test(line)) return;
                 if (mode === 'manual' && /^(?:主诉|现病史|既往史|中医诊断|西医诊断|诊断|医嘱|治疗方案|用药|处方|护理|生命体征|查体)[：:]/.test(line)) { flush(); heading = ''; inheritedDate = ''; inheritedTime = ''; return; }
-                const leadingHeading = /^(辅助检查|化验结果|检查结果|血糖谱(?:监测)?)[：:]\s*(?=20\d{2}[年\-\/.])/.exec(line);
+                const leadingHeading = /^(辅助检查|化验结果|检查结果|血糖谱(?:监测|结果)?(?:[（(]mmol\s*\/\s*[lL][）)])?)[：:]\s*(?=20\d{2}[年\-\/.])/.exec(line);
                 if (leadingHeading) { flush(); heading = leadingHeading[1]; line = line.slice(leadingHeading[0].length); }
                 const dated = /^(20\d{2}[年\-\/.]\d{1,2}[月\-\/.]\d{1,2}日?)(?:[ T]+(\d{1,2}:\d{2}(?::\d{2})?))?\s*/.exec(line);
                 let rest = line;
@@ -10938,7 +11052,8 @@ xxxx-xx-xx 08:30　　　　　　徐敬才主任医师查房记录
             baselineVitalSignsSource:cache.captureMode || '当前三测单基线',
             baselineVitalSignsCapturedAt:cache.capturedAt || '',
             baselineLisPacsRange:cache.queryStart && cache.queryEnd ? cache.queryStart+' 至 '+cache.queryEnd : '',
-            baselineExtendedLisText:changed ? '' : options.extendedText || ''};
+            baselineExtendedLisText:changed ? '' : options.extendedText || '',
+            baselineBloodGlucoseText:changed ? '' : options.bloodGlucoseText || ''};
         const kind = options.kind || 'text';
         if (kind === 'vital') {
             let data;
@@ -10981,6 +11096,7 @@ xxxx-xx-xx 08:30　　　　　　徐敬才主任医师查房记录
                     }
                 });
             }
+            if (record.baselineBloodGlucoseText) inpatientBloodGlucoseParseBaseline(record.baselineBloodGlucoseText, record);
             const layer = inpatientBaselineVisualOpenLisPacsVisual(null,data,record);
             const warnings = Array.from(new Set(
                 (Array.isArray(data.warnings) ? data.warnings : [])
@@ -11929,6 +12045,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_LIS_PACS_VISUAL_MO
                     ? progressPlain(section._baselineExtendedLisText)
                     : ''
             );
+        const bloodGlucoseHtml = inpatientBloodGlucoseVisualHtml(record.baselineBloodGlucoseText, record);
         const extendedLis = inpatientVisualParseExtendedLis(
             extendedLisText
         );
@@ -12028,6 +12145,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_LIS_PACS_VISUAL_MO
                             '</section>'
                             : ''
                     ) +
+                    bloodGlucoseHtml +
                     '<section class="lis-pacs-visual-section">' +
                         '<div class="lis-pacs-visual-section-title"><span>金域申请项目</span></div>' +
                         '<div class="lis-pacs-visual-note">按当前住院号及查询日期范围读取金域申请目录，展示申请项目和上传状态。</div>' +
@@ -19497,66 +19615,55 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
         window.clearInterval(task.abortTimer);
         if (task.iframe && task.iframe.parentNode) task.iframe.remove();
         progressLisPacsLisReportPending.delete(taskId);
-        if (error) {
-            task.reject(error);
-            return;
-        }
+        if (error) { task.reject(error); return; }
         let items = [];
-        Array.from(task.pages.keys()).sort(function (first, second) {
-            return first - second;
-        }).forEach(function (page) {
-            items = items.concat(task.pages.get(page) || []);
-        });
-        items = progressLisPacsLisPacsDedupeItems(
-            items.concat(task.domItems || [])
-        );
-        task.resolve({
-            status: items.length
-                ? 'ok'
-                : (timeoutFinish ? 'timeout_no_items' : 'no_items'),
-            barcode: task.barcode,
-            items: items,
-            pageCount: task.pages.size,
-            domCount: (task.domItems || []).length
-        });
+        Array.from(task.pages.keys()).sort(function (a,b) { return a-b; }).forEach(function (page) { items = items.concat(task.pages.get(page) || []); });
+        items = progressLisPacsLisPacsDedupeItems(items.concat(task.domItems || []));
+        const complete = task.complete === true;
+        const warning = complete ? '' : (task.pageError || (!task.bridgeReady
+            ? '未收到8000报告桥握手，请刷新页面并确认新版脚本已加载到报告页'
+            : !task.pages.size ? '报告桥已连接但未捕获分页会话，请重新提取；完整性未确认'
+            : timeoutFinish ? '报告分页读取超时，完整性未确认' : '报告分页完整性未确认'));
+        task.resolve({ status: complete ? (items.length ? 'ok' : 'no_items') : 'partial', barcode: task.barcode,
+            items: items, pageCount: task.pages.size, expectedPageCount: Number(task.expectedPageCount) || 0,
+            complete: complete, error: warning, domCount: (task.domItems || []).length });
     }
 
     function progressLisPacsEnsureLisReportBridge() {
         if (progressLisPacsLisReportBridgeReady) return;
         progressLisPacsLisReportBridgeReady = true;
         window.addEventListener('message', function (event) {
-            const expectedOrigin = location.protocol + '//' +
-                PROGRESS_LIS_PACS_LIS_REPORT_HOST + ':' +
-                PROGRESS_LIS_PACS_LIS_REPORT_PORT;
+            const expectedOrigin = location.protocol + '//' + PROGRESS_LIS_PACS_LIS_REPORT_HOST + ':' + PROGRESS_LIS_PACS_LIS_REPORT_PORT;
             if (event.origin !== expectedOrigin) return;
-            const data = event.data || {};
-            if (
-                data.type !== 'OHA_INPATIENT_LIS_REPORT_PAGE' &&
-                data.type !== 'OHA_INPATIENT_LIS_DOM_SNAPSHOT'
-            ) return;
-            const task = progressLisPacsLisReportPending.get(
-                String(data.taskId || '')
-            );
-            if (!task || task.settled || event.source !== task.iframe.contentWindow) return;
-            if (
-                progressPlain(data.barcode) !==
-                progressPlain(task.barcode)
-            ) return;
+            let data;
+            try { data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data || {}; } catch (error) { return; }
+            if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+            if (!['OHA_INPATIENT_LIS_REPORT_PAGE','OHA_INPATIENT_LIS_DOM_SNAPSHOT','OHA_INPATIENT_LIS_REPORT_STATE'].includes(data.type)) return;
+            const task = progressLisPacsLisReportPending.get(String(data.taskId || ''));
+            if (!task || task.settled || progressPlain(data.barcode) !== progressPlain(task.barcode)) return;
+            // Tampermonkey/WebView2 may expose a null or wrapped event.source.
+            // Bind by the exact report origin, per-request random task ID and barcode.
+            task.bridgeReady = true;
+            window.clearTimeout(task.quietTimer);
+            if (data.type === 'OHA_INPATIENT_LIS_REPORT_STATE') {
+                task.expectedPageCount = Math.max(Number(task.expectedPageCount) || 0, Number(data.expectedPageCount) || 0);
+                task.pageError = String(data.error || '');
+                if (data.state === 'complete' || data.state === 'partial') {
+                    task.complete = data.state === 'complete' && task.expectedPageCount > 0 &&
+                        task.expectedPageCount <= 100 && Array.from({ length: task.expectedPageCount }, function (_,i) { return i; })
+                            .every(function (index) { return task.pages.has(index); });
+                    progressLisPacsLisFinishReport(task.taskId, false);
+                }
+                return;
+            }
             const incoming = progressLisPacsLisPacsDedupeItems(data.items);
             if (data.type === 'OHA_INPATIENT_LIS_REPORT_PAGE') {
-                const page = Math.max(0, Number(data.page) || 0);
-                const previous = task.pages.get(page) || [];
-                if (incoming.length >= previous.length) {
-                    task.pages.set(page, incoming);
-                }
-            } else if (incoming.length > task.domItems.length) {
-                task.domItems = incoming;
-            }
-            if (!incoming.length) return;
-            window.clearTimeout(task.quietTimer);
-            task.quietTimer = window.setTimeout(function () {
-                progressLisPacsLisFinishReport(task.taskId, false);
-            }, 2500);
+                const page = Number(data.page);
+                if (!Number.isInteger(page) || page < 0 || page >= 100) return;
+                const previous = task.pages.get(page);
+                if (!previous || incoming.length >= previous.length) task.pages.set(page, incoming);
+            } else if (incoming.length > task.domItems.length) task.domItems = incoming;
+            // Only an explicit all-pages state completes the task. A quiet first page is insufficient.
         });
     }
 
@@ -19567,8 +19674,13 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
         }
         progressLisPacsEnsureLisReportBridge();
         return new Promise(function (resolve, reject) {
-            const taskId = 'lis-' + Date.now().toString(36) + '-' +
-                Math.random().toString(36).slice(2, 10);
+            let nonce;
+            try {
+                const bytes = new Uint32Array(4);
+                window.crypto.getRandomValues(bytes);
+                nonce = Array.from(bytes).map(function (value) { return value.toString(16).padStart(8, '0'); }).join('');
+            } catch (error) { nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2); }
+            const taskId = 'lis-' + Date.now().toString(36) + '-' + nonce;
             const iframe = document.createElement('iframe');
             iframe.setAttribute('aria-hidden', 'true');
             iframe.style.cssText = [
@@ -19592,12 +19704,12 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                 quietTimer: 0,
                 hardTimer: 0,
                 abortTimer: 0,
-                settled: false
+                settled: false, complete: false, bridgeReady: false, expectedPageCount: 0, pageError: ''
             };
             progressLisPacsLisReportPending.set(taskId, task);
             task.hardTimer = window.setTimeout(function () {
                 progressLisPacsLisFinishReport(taskId, true);
-            }, 20000);
+            }, 45000);
             task.abortTimer = window.setInterval(function () {
                 if (!progressLisPacsAbortRequested(modal)) return;
                 const abortError = new Error('同步已由用户中止');
@@ -20500,11 +20612,12 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                 lisReports.push(Object.assign({}, order, {
                     reportStatus: report.status,
                     items: report.items,
-                    pageCount: report.pageCount,
+                    pageCount: report.pageCount, expectedPageCount: report.expectedPageCount, complete: report.complete,
                     domCount: report.domCount,
-                    error: ''
+                    error: report.error || ''
                 }));
-                if (!report.items.length) failedCount += 1;
+                if (!report.items.length || report.complete !== true) failedCount += 1;
+                if (report.error) errors.push((order.name || 'LIS报告') + '：' + report.error);
             } catch (error) {
                 if (progressLisPacsAbortRequested(modal)) throw error;
                 failedCount += 1;
@@ -20920,11 +21033,290 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                 : '',
             '各项检查按资料中实际检查或报告回报日期归入相应病程；不得把后续才取得的结果提前写入较早病程',
             '报告日期或回报时间不明时保留不明状态，不根据缓存查询区间推定时间',
-            '金域申请项目和PACS申请项目仅表示已申请，上传状态不等于检验结果，不能当作已回报的检查结论'
+            '金域申请项目和PACS申请项目仅表示已申请，上传状态不等于检验结果，不能当作已回报的检查结论',
+            '血糖谱按记录所属日期引用；日期后的“无”表示当天无有效测值，不代表正常，“无异常”仅指当日已测数值均在程序约定范围；拒测不得改写成已测值或正常结果'
         ].filter(Boolean);
         return '【本次住院LIS/PACS辅助检查】\n' + text +
             '\n（' + rules.join('；') + '。）';
     }
+
+    const INPATIENT_BLOOD_GLUCOSE_HOSPITAL = '济南健佳中医医院';
+    const INPATIENT_BLOOD_GLUCOSE_FIELDS = [
+        { key: 'breakfastBefore', label: '空腹', visual: '早餐前（空腹）', post: false },
+        { key: 'breakfastAfter', label: '餐后', visual: '早餐后', post: true },
+        { key: 'lunchBefore', label: '午餐前', visual: '午餐前', post: false },
+        { key: 'lunchAfter', label: '午餐后', visual: '午餐后', post: true },
+        { key: 'dinnerBefore', label: '晚餐前', visual: '晚餐前', post: false },
+        { key: 'dinnerAfter', label: '晚餐后', visual: '晚餐后', post: true },
+        { key: 'sleepBefore', label: '睡前', visual: '睡前', post: true },
+        { key: 'random', label: '随机', visual: '随机', post: false }
+    ];
+
+    function inpatientBloodGlucoseDate(value) {
+        const match = inpatientVisualOneLine(value).match(
+            /^(20\d{2})[-\/.](\d{1,2})[-\/.](\d{1,2})(?:[ T]|$)/
+        );
+        if (!match) return '';
+        const y = Number(match[1]), m = Number(match[2]), d = Number(match[3]);
+        const date = new Date(Date.UTC(y, m - 1, d));
+        if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return '';
+        return match[1] + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    }
+
+    function inpatientBloodGlucoseMeasurement(value, field) {
+        const text = inpatientVisualOneLine(value).slice(0, 60);
+        // 不使用parseFloat：拒测、HI/LO、范围文字等不能变成虚构测值。
+        const match = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[↑↓]?\s*(?:mmol\s*\/\s*l)?$/i);
+        const number = match ? Number(match[1]) : NaN;
+        if (!Number.isFinite(number)) return { text: text, numeric: false, direction: '' };
+        const post = Boolean(field && field.post);
+        // 用户指定：餐后/睡前3.9＜值＜7.8；空腹/餐前/随机3.9–6.1（含边界）。
+        const direction = (post ? number <= 3.9 : number < 3.9)
+            ? '↓'
+            : (post ? number >= 7.8 : number > 6.1) ? '↑' : '';
+        return { text: match[1], numeric: true, number: number, direction: direction };
+    }
+
+    function inpatientBloodGlucoseResponseRows(payload) {
+        function find(value, depth) {
+            if (Array.isArray(value)) return value;
+            if (!value || typeof value !== 'object' || depth > 5) return null;
+            if (value.success === false || (value.code !== undefined && value.code !== null && !['0', '200', '00000'].includes(String(value.code)))) {
+                const authFailed = /^(401|403)$/.test(String(value.code));
+                throw new Error(authFailed
+                    ? '8997认证失效，请回8996患者查询页或血糖谱页面重新查询后重试'
+                    : '血糖谱接口返回业务失败，未覆盖已有基线');
+            }
+            for (const key of ['rows', 'records', 'list', 'data', 'result']) {
+                if (value[key] === undefined || value[key] === null) continue;
+                const rows = find(value[key], depth + 1);
+                if (rows !== null) {
+                    if (Number(value.total) > rows.length) {
+                        throw new Error('血糖谱接口返回记录不完整，未覆盖已有基线');
+                    }
+                    return rows;
+                }
+            }
+            return null;
+        }
+        const rows = find(payload, 0);
+        if (!rows) throw new Error('血糖谱接口未返回可识别的记录数组，未覆盖已有基线');
+        return rows;
+    }
+
+    function inpatientBloodGlucoseNormalizePayload(payload, record, range) {
+        const source = typeof payload === 'string' ? JSON.parse(payload) : payload;
+        const targetNo = progressLisPacsPacsAdmissionKey(record && record.admissionNo);
+        const storedNo = progressLisPacsPacsAdmissionKey(source && source.admissionNo);
+        if (targetNo && storedNo && storedNo !== targetNo) throw new Error('血糖谱基线住院号与当前患者不一致');
+        const expectedNo = targetNo || storedNo;
+        const rows = source && source.kind === 'blood-glucose-baseline' && Array.isArray(source.records)
+            ? source.records
+            : inpatientBloodGlucoseResponseRows(source);
+        const bounds = range || (source && source.range) || {};
+        const start = inpatientBloodGlucoseDate(bounds.startDate || (record && record.admissionDate));
+        const end = inpatientBloodGlucoseDate(bounds.endDate) || inpatientBloodGlucoseToday();
+        const byKey = new Map();
+        const warnings = [];
+        let unmatched = 0, invalidDates = 0, outOfRange = 0;
+        let hospitalName = inpatientVisualOneLine(source && (source.hospitalName || source.institutionName));
+        rows.forEach(function (row, index) {
+            if (!row || typeof row !== 'object' || Array.isArray(row)) {
+                throw new Error('血糖谱记录结构无效，未覆盖已有基线');
+            }
+            if (String(row.delFlag || '0') !== '0') return;
+            // mrid才是接口使用的住院号，不能拿indepaid或姓名替代。
+            const mrid = progressLisPacsPacsAdmissionKey(row.mrid);
+            if (!mrid || (expectedNo && mrid !== expectedNo)) { unmatched += 1; return; }
+            const name = progressCleanPatientName(row.patientName);
+            if (name && progressCleanPatientName(record && record.name) && name !== progressCleanPatientName(record.name)) {
+                throw new Error('血糖谱接口住院号匹配但姓名不符，未覆盖已有基线');
+            }
+            // 补录/修改时间不能代替测量所属日期；只使用createTime。
+            const date = inpatientBloodGlucoseDate(row.createTime);
+            if (!date) { invalidDates += 1; return; }
+            if ((start && date < start) || (end && date > end)) { outOfRange += 1; return; }
+            if (!INPATIENT_BLOOD_GLUCOSE_FIELDS.some(function (field) { return Object.prototype.hasOwnProperty.call(row, field.key); })) {
+                throw new Error('血糖谱记录缺少血糖项目字段，未覆盖已有基线');
+            }
+            const clean = {
+                id: inpatientVisualOneLine(row.id).slice(0, 80),
+                mrid: mrid,
+                createTime: inpatientVisualOneLine(row.createTime).slice(0, 40),
+                updateTime: inpatientVisualOneLine(row.updateTime).slice(0, 40)
+            };
+            INPATIENT_BLOOD_GLUCOSE_FIELDS.forEach(function (field) {
+                clean[field.key] = row[field.key] === null || row[field.key] === undefined
+                    ? null : inpatientVisualOneLine(row[field.key]).slice(0, 60);
+            });
+            const institution = inpatientVisualOneLine(row.hospitalName || row.institutionName ||
+                (/医院|卫生院|医疗中心/.test(String(row.hospitalArea || '')) ? row.hospitalArea : ''));
+            if (institution) {
+                if (hospitalName && hospitalName !== institution) throw new Error('血糖谱返回多个检查机构，未覆盖已有基线');
+                hospitalName = institution;
+            }
+            const key = clean.id ? 'id:' + clean.id : JSON.stringify(clean);
+            const previous = byKey.get(key);
+            if (previous && (previous.mrid !== clean.mrid || inpatientBloodGlucoseDate(previous.createTime) !== date)) {
+                throw new Error('血糖谱记录ID对应多个患者或日期，未覆盖已有基线');
+            }
+            if (!previous || clean.updateTime >= previous.updateTime) byKey.set(key, clean);
+        });
+        if (unmatched && !byKey.size) throw new Error('血糖谱未匹配当前住院号，未覆盖已有基线');
+        if (invalidDates && !byKey.size) throw new Error('血糖谱记录缺少有效createTime，未覆盖已有基线');
+        if (unmatched) warnings.push('跳过非当前住院号/缺少mrid的记录' + unmatched + '条');
+        if (invalidDates) warnings.push('跳过缺少有效createTime的记录' + invalidDates + '条');
+        if (outOfRange) warnings.push('跳过本次住院日期范围外记录' + outOfRange + '条');
+        const records = Array.from(byKey.values()).sort(function (a, b) {
+            return inpatientBloodGlucoseDate(a.createTime).localeCompare(inpatientBloodGlucoseDate(b.createTime)) ||
+                a.createTime.localeCompare(b.createTime) || a.id.localeCompare(b.id);
+        });
+        return {
+            schemaVersion: 1,
+            kind: 'blood-glucose-baseline',
+            admissionNo: expectedNo || (records[0] && records[0].mrid) || '',
+            hospitalName: hospitalName || INPATIENT_BLOOD_GLUCOSE_HOSPITAL,
+            range: { startDate: start, endDate: end, label: start ? (start === end ? start : start + ' 至 ' + end) : '截至' + end },
+            capturedAt: inpatientVisualOneLine(source && source.capturedAt) || '',
+            records: records,
+            warnings: warnings
+        };
+    }
+
+    function inpatientBloodGlucoseParseBaseline(rawText, record) {
+        if (!progressPlain(rawText)) return null;
+        return inpatientBloodGlucoseNormalizePayload(rawText, record);
+    }
+
+    function inpatientBloodGlucoseOutput(data, abnormalOnly) {
+        if (!data) return '';
+        const byDate = new Map();
+        (data.records || []).forEach(function (row) {
+            const date = inpatientBloodGlucoseDate(row.createTime);
+            if (!date) return;
+            if (!byDate.has(date)) byDate.set(date, { values: [], numericCount: 0 });
+            const day = byDate.get(date);
+            INPATIENT_BLOOD_GLUCOSE_FIELDS.forEach(function (field) {
+                const value = inpatientBloodGlucoseMeasurement(row[field.key], field);
+                // 完整基线保留非空原文；摘要只收集数值异常，并统计当天有效测值。
+                if (value.numeric) {
+                    day.numericCount += 1;
+                    if (abnormalOnly === true && !value.direction) return;
+                } else if (abnormalOnly === true || !value.text) {
+                    return;
+                }
+                day.values.push(field.label + value.text + value.direction);
+            });
+        });
+        const body = Array.from(byDate.keys()).sort().map(function (date) {
+            const day = byDate.get(date);
+            if (day.values.length) return date + ' ' + day.values.join('，');
+            if (abnormalOnly === true) {
+                // 拒测/空值不能据此判为正常；只评价已返回的有效数值。
+                return date + ' ' + (day.numericCount ? '无异常' : '无');
+            }
+            return '';
+        }).filter(Boolean).join('；');
+        return '血糖谱结果（mmol/L）：' + (body || '当前范围未提取到有效数值') +
+            '（' + (data.hospitalName || INPATIENT_BLOOD_GLUCOSE_HOSPITAL) + '）';
+    }
+
+    function inpatientBloodGlucoseVisualHtml(rawText, record) {
+        if (!progressPlain(rawText)) return '';
+        const data = inpatientBloodGlucoseParseBaseline(rawText, record);
+        const cells = (data.records || []).map(function (row) {
+            return '<tr><td style="white-space:nowrap;">' + inpatientVisualEscapeHtml(inpatientBloodGlucoseDate(row.createTime)) + '</td>' +
+                INPATIENT_BLOOD_GLUCOSE_FIELDS.map(function (field) {
+                    const value = inpatientBloodGlucoseMeasurement(row[field.key], field);
+                    const color = value.direction === '↑' ? '#c2410c' : value.direction === '↓' ? '#2563a8' : value.numeric ? '#27343c' : '#75838c';
+                    return '<td style="white-space:nowrap;color:' + color + ';font-weight:' + (value.direction ? 'bold' : 'normal') + ';">' +
+                        inpatientVisualEscapeHtml((value.text || '—') + value.direction) + '</td>';
+                }).join('') + '</tr>';
+        }).join('');
+        return '<section class="lis-pacs-visual-section blood-glucose-visual-section">' +
+            '<div class="lis-pacs-visual-section-title"><span>血糖谱完整基线（mmol/L）</span><span>' + data.records.length + ' 条记录</span></div>' +
+            '<div class="lis-pacs-visual-note">空腹、午晚餐前及随机：3.9–6.1（含边界）；餐后及睡前：3.9＜值＜7.8。↑偏高、↓偏低；空值以—显示，拒测等原文保留，不参与异常提取。检查机构：' + inpatientVisualEscapeHtml(data.hospitalName) + '</div>' +
+            '<div class="lis-pacs-visual-report"><div class="lis-pacs-visual-table-wrap"><table><thead><tr><th>日期</th>' +
+                INPATIENT_BLOOD_GLUCOSE_FIELDS.map(function (field) { return '<th>' + inpatientVisualEscapeHtml(field.visual) + '</th>'; }).join('') +
+            '</tr></thead><tbody>' + (cells || '<tr><td colspan="9" class="lis-pacs-visual-empty">当前范围没有血糖谱记录。</td></tr>') + '</tbody></table></div></div>' +
+            '<div class="lis-pacs-visual-note" style="white-space:pre-wrap;">' + inpatientVisualEscapeHtml(inpatientBloodGlucoseOutput(data, false)) + '</div></section>';
+    }
+
+    function inpatientBloodGlucoseToday() {
+        const date = new Date();
+        return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+    }
+
+    async function inpatientReadBloodGlucoseFromInterface(record, modal) {
+        progressLisPacsThrowIfAborted(modal);
+        const admissionNo = progressLisPacsPacsAdmissionKey(record && record.admissionNo);
+        if (!admissionNo || /^LOCAL-/i.test(admissionNo)) throw new Error('血糖谱接口需要有效住院号');
+        const auth = inpatientBloodGlucoseReadAuth();
+        if (!auth || !progressPlain(auth.token)) throw new Error('请先在8996患者查询或血糖谱页面查询一次，以获取当前血糖谱认证');
+        const startDate = inpatientBloodGlucoseDate(record.admissionDate);
+        const endDate = inpatientBloodGlucoseDate(record.queryEnd) || inpatientBloodGlucoseToday();
+        if (!startDate || startDate > endDate) throw new Error('血糖谱查询日期范围无效');
+        const payload = await new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'POST', url: INPATIENT_BLOOD_GLUCOSE_API_URL + encodeURIComponent(admissionNo),
+                headers: { Accept: 'application/json, text/plain, */*', token: String(auth.token), Referer: 'http://11.12.199.3:8996/' },
+                data: null,
+                anonymous: true, timeout: 16000,
+                onload: function (response) {
+                    if (response.status === 400) {
+                        reject(new Error('血糖谱接口HTTP 400；若使用OHA Windows，请应用本机血糖谱路由修复并完全重启客户端后重试')); return;
+                    }
+                    if (response.status === 401 || response.status === 403) {
+                        reject(new Error('8997血糖谱认证失效，请回8996页面重新查询后重试')); return;
+                    }
+                    if (response.status < 200 || response.status >= 300) { reject(new Error('血糖谱接口HTTP ' + response.status)); return; }
+                    try { resolve(JSON.parse(response.responseText)); }
+                    catch (error) { reject(new Error('血糖谱接口未返回有效JSON')); }
+                },
+                onerror: function () { reject(new Error('血糖谱接口请求失败')); },
+                ontimeout: function () { reject(new Error('血糖谱接口请求超时')); },
+                onabort: function () { reject(new Error('血糖谱接口请求已中止')); }
+            });
+        });
+        progressLisPacsThrowIfAborted(modal);
+        const data = inpatientBloodGlucoseNormalizePayload(payload, record, { startDate: startDate, endDate: endDate });
+        data.capturedAt = new Date().toISOString();
+        const text = JSON.stringify(data);
+        if (text.length > PROGRESS_LIS_PACS_MAX_LIS_PACS_BASELINE_TEXT) throw new Error('血糖谱基线超过600000字符，已停止保存');
+        return { text: text, data: data, count: data.records.length, warnings: data.warnings };
+    }
+
+    async function inpatientBloodGlucoseOptionalFetch(record, modal, enabled, previous) {
+        if (enabled !== true) return { text: previous && previous.bloodGlucoseText || '', count: previous && previous.bloodGlucoseCount || 0,
+            capturedAt: previous && previous.bloodGlucoseCapturedAt || '', warnings: [] };
+        try {
+            const result = await inpatientReadBloodGlucoseFromInterface(record, modal);
+            return { text: result.text, count: result.count, capturedAt: result.data.capturedAt, warnings: result.warnings };
+        } catch (error) {
+            if (progressLisPacsAbortRequested(modal)) throw error;
+            const warnings = ['血糖谱接口：' + String(error && error.message || error)];
+            let data = null;
+            if (previous && previous.bloodGlucoseText) {
+                try {
+                    data = inpatientBloodGlucoseNormalizePayload(previous.bloodGlucoseText, record,
+                        { startDate: record.admissionDate, endDate: record.queryEnd });
+                    warnings.push('血糖谱沿用上次成功读取的基线，读取时间：' + (previous.bloodGlucoseCapturedAt || '未记录'));
+                } catch (ignored) {}
+            }
+            return { text: data ? JSON.stringify(data) : '', count: data ? data.records.length : 0,
+                capturedAt: data && previous.bloodGlucoseCapturedAt || '', warnings: warnings };
+        }
+    }
+
+    function inpatientLisPacsOutputWithExtended(data, extendedText, full, include, mergeTitle, bloodGlucoseText, includeBloodGlucose) {
+        const base = inpatientLisPacsOutputWithoutBloodGlucose(data, extendedText, full, include, mergeTitle);
+        if (includeBloodGlucose !== true || !progressPlain(bloodGlucoseText)) return base;
+        const identity = data && data.patient || {};
+        const record = { admissionNo: identity.inpatientNo || identity.admissionNo || '', name: identity.name || '' };
+        const parsed = inpatientBloodGlucoseNormalizePayload(bloodGlucoseText, record, data && data.range);
+        return base + '\n' + (full ? '【血糖谱完整基线】' : '【血糖谱程序摘要】') + '\n' + inpatientBloodGlucoseOutput(parsed, !full);
+    }
+
 
     function inpatientExtendedLisMapReagentName(value) {
         const name = progressPlain(value);
@@ -20951,22 +21343,25 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
             ) || 'null');
             return {
                 callExtendedLis: Boolean(value && value.callExtendedLis === true),
+                callBloodGlucose: Boolean(value && value.callBloodGlucose === true),
                 mergeSummaryTitle: value && value.mergeSummaryTitle !== undefined
                     ? value.mergeSummaryTitle !== false : true
             };
         } catch (error) {
-            return { callExtendedLis: false, mergeSummaryTitle: true };
+            return { callExtendedLis: false, callBloodGlucose: false, mergeSummaryTitle: true };
         }
     }
 
-    function inpatientSaveExtendedLisOptions(callExtendedLis, mergeSummaryTitle) {
+    function inpatientSaveExtendedLisOptions(callExtendedLis, mergeSummaryTitle, callBloodGlucose) {
         const value = {callExtendedLis: Boolean(callExtendedLis),
+            callBloodGlucose: callBloodGlucose === undefined ? inpatientLoadExtendedLisOptions().callBloodGlucose : callBloodGlucose === true,
             mergeSummaryTitle: Boolean(mergeSummaryTitle)};
         localStorage.setItem(INPATIENT_EXTENDED_LIS_OPTIONS_STORAGE_KEY,
             JSON.stringify(value));
         document.querySelectorAll('.inpatient-lis-call-extended').forEach(function (box) {
             box.checked = value.callExtendedLis;
         });
+        document.querySelectorAll('.inpatient-lis-call-blood-glucose').forEach(function (box) { box.checked = value.callBloodGlucose; });
         document.querySelectorAll('.inpatient-lis-merge-summary-title').forEach(function (box) {
             box.checked = value.mergeSummaryTitle;
             box.disabled = !value.callExtendedLis;
@@ -20975,7 +21370,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
         });
     }
 
-    function inpatientLisPacsOutputWithExtended(data, extendedText, full, include, mergeTitle) {
+    function inpatientLisPacsOutputWithoutBloodGlucose(data, extendedText, full, include, mergeTitle) {
         const base = progressLisPacsLisPacsOutput(data, !full);
         if (!include || !progressPlain(extendedText)) return base;
         const parsed = JSON.parse(extendedText);
@@ -22248,6 +22643,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
             Number(cache.pacsReportCount || 0) + '份' +
             '；金域申请' + progressLisPacsKingMedCachedCountLabel(cache) +
             (cache.extendedReportCount ? '；扩展LIS' + cache.extendedReportCount + '份' : '') +
+            (cache.bloodGlucoseText ? '；血糖谱' + Number(cache.bloodGlucoseCount || 0) + '条' : '') +
             (cache.warnings && cache.warnings.length
                 ? '；部分读取提示：' + cache.warnings.join('；') : '') +
             (String(cache.resultText || '').trim()
@@ -22530,7 +22926,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                                 '<button type="button" class="danger progress-lis-pacs-clear">清空当前患者LIS/PACS</button>' +
                                 '<button type="button" class="secondary progress-lis-pacs-baseline">基线数据</button>' +
                                 '<button type="button" class="secondary progress-lis-pacs-abort" disabled>中止提取</button>' +
-                                '<label title="本次提取时同时按住院号读取赛雅特扩展LIS；接口失败不会覆盖院内基线" style="display:flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;"><input type="checkbox" class="inpatient-lis-call-extended">调用扩展LIS接口</label>' +
+                                '<label title="本次提取时同时按住院号读取赛雅特扩展LIS；接口失败不会覆盖院内基线" style="display:flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;"><input type="checkbox" class="inpatient-lis-call-extended">调用扩展LIS接口</label><label title="读取当前住院号及本次日期范围的血糖谱；完整基线保留拒测，预处理按日输出异常、无异常或无；不调用AI" style="display:flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;"><input type="checkbox" class="inpatient-lis-call-blood-glucose">调用血糖谱接口</label>' +
                                 '<label title="开启时扩展LIS直接并入【LIS程序摘要】；关闭时独立显示【扩展LIS程序摘要】" style="display:flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;"><input type="checkbox" class="inpatient-lis-merge-summary-title">合并摘要标题</label>' +
                             '</div>' +
                             '<div class="progress-status progress-lis-pacs-status warn">尚未读取当前患者LIS/PACS。</div>' +
@@ -22596,6 +22992,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
         const lisPacsAbortButton = modal.querySelector('.progress-lis-pacs-abort');
         const lisPacsStatusBox = modal.querySelector('.progress-lis-pacs-status');
         const lisCallExtended = modal.querySelector('.inpatient-lis-call-extended');
+        const lisCallBloodGlucose = modal.querySelector('.inpatient-lis-call-blood-glucose');
         const lisMergeTitle = modal.querySelector('.inpatient-lis-merge-summary-title');
         const vitalRawBox = modal.querySelector('.progress-vital-raw');
         const vitalPromptBox = modal.querySelector('.progress-vital-prompt');
@@ -23752,6 +24149,11 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
 
         const extendedOptions = inpatientLoadExtendedLisOptions();
         lisCallExtended.checked = extendedOptions.callExtendedLis;
+        lisCallBloodGlucose.checked = extendedOptions.callBloodGlucose;
+        lisCallBloodGlucose.addEventListener('change', function () {
+            inpatientSaveExtendedLisOptions(lisCallExtended.checked, lisMergeTitle.checked, lisCallBloodGlucose.checked);
+            showStatus('血糖谱开关已记忆；重新读取或预处理后应用。已有基线保留。', 'success');
+        });
         lisMergeTitle.checked = extendedOptions.mergeSummaryTitle;
         lisMergeTitle.disabled = !lisCallExtended.checked;
         if (!lisCallExtended.checked) lisMergeTitle.parentElement.style.opacity = '.52';
@@ -23779,7 +24181,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
 
         inpatientBindBaselineVisualButton(modal, '.progress-lis-pacs-visual', function () {
             const identity = progressLisPacsCurrentIdentity(), cache = findProgressLisPacsCache(identity);
-            return {kind:'lis', value:lisPacsRawBox.value, identity:identity, cache:cache, extendedText:lisCallExtended.checked && cache ? cache.extendedText : ''};
+            return {kind:'lis', value:lisPacsRawBox.value, identity:identity, cache:cache, extendedText:lisCallExtended.checked && cache ? cache.extendedText : '', bloodGlucoseText:lisCallBloodGlucose.checked && cache ? cache.bloodGlucoseText : ''};
         });
 
         modal.querySelector('.progress-lis-pacs-baseline').addEventListener('click', function () {
@@ -23787,7 +24189,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                 const identity = progressLisPacsCurrentIdentity();
                 openPatientAiManualEditor({
                     baselineVisual:'lis', identity:identity,
-                    visualOptions:function () {const cache = findProgressLisPacsCache(identity); return {cache:cache, extendedText:lisCallExtended.checked && cache ? cache.extendedText : ''};},
+                    visualOptions:function () {const cache = findProgressLisPacsCache(identity); return {cache:cache, extendedText:lisCallExtended.checked && cache ? cache.extendedText : '', bloodGlucoseText:lisCallBloodGlucose.checked && cache ? cache.bloodGlucoseText : ''};},
                     title: 'LIS/PACS原始基线数据',
                     saveLabel: '保存基线',
                     hint: '患者：' + patientIdentityLabel(identity) +
@@ -23822,6 +24224,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                 saveProgressLisPacsCache(Object.assign({}, old, {
                     identity: identity, rawText: rawText, resultText: '',
                     extendedText: '', extendedReportCount: 0,
+                    bloodGlucoseText: '', bloodGlucoseCount: 0, bloodGlucoseCapturedAt: '',
                     processingMode: '', manuallyEditedAt: new Date().toLocaleString()
                 }));
                 lisPacsResultBox.value = '';
@@ -23912,7 +24315,13 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                     progressLisPacsCurrentIdentity().inpatientNo, identity.inpatientNo
                 )) throw new Error('扩展LIS读取期间已切换患者，本次结果未写入缓存');
                 if (selectedProgressToday() !== endDate) throw new Error('查询截止日已改变，请重新读取');
+                const glucose = await inpatientBloodGlucoseOptionalFetch(interfaceRecord, modal, lisCallBloodGlucose.checked, findProgressLisPacsCache(identity));
+                progressLisPacsThrowIfAborted(modal);
+                if (!progressLisPacsPacsAdmissionMatches(progressLisPacsCurrentIdentity().inpatientNo, identity.inpatientNo) || selectedProgressToday() !== endDate) {
+                    throw new Error('血糖谱读取期间患者或截止日期已改变，本次结果未写入缓存');
+                }
                 const cache = saveProgressLisPacsCache({
+                    bloodGlucoseText: glucose.text, bloodGlucoseCount: glucose.count, bloodGlucoseCapturedAt: glucose.capturedAt,
                     identity: identity, rawText: result.text, resultText: '',
                     extendedText: extended ? extended.text : '',
                     extendedReportCount: extended ? extended.reportCount : 0,
@@ -23924,7 +24333,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                     pacsReportCount: result.pacsReportCount,
                     warnings: (result.warnings || []).concat(
                         extended ? extended.warnings || [] :
-                        extendedWarning ? [extendedWarning] : []),
+                        extendedWarning ? [extendedWarning] : []).concat(glucose.warnings),
                     capturedAt: new Date().toLocaleString(),
                     captureMode: 'his-lis-pacs-interface'
                 });
@@ -23965,7 +24374,7 @@ html[data-medical-suite-flex-modal="1"] #${INPATIENT_BASELINE_ORDER_VISUAL_MODAL
                       '\n缺失接口或报告不能视为阴性结果。\n'
                     : '') + inpatientLisPacsOutputWithExtended(
                         data, old.extendedText, full,
-                        lisCallExtended.checked, lisMergeTitle.checked
+                        lisCallExtended.checked, lisMergeTitle.checked, old.bloodGlucoseText, lisCallBloodGlucose.checked
                     );
                 if (result.length > 60000) {
                     throw new Error('结果超过60000字符，请缩小查询范围或先在基线数据中整理');
@@ -31082,11 +31491,17 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
         const lisResult = modal.querySelector('.discharge-lis-result');
         const lisStatus = modal.querySelector('.discharge-lis-status');
         const extendedBox = modal.querySelector('.discharge-section .inpatient-lis-call-extended');
+        const bloodGlucoseBox = modal.querySelector('.discharge-section .inpatient-lis-call-blood-glucose');
         const mergeBox = modal.querySelector('.discharge-section .inpatient-lis-merge-summary-title');
         vitalPrompt.value = loadProgressVitalSignsPrompt();
         solidify.checked = loadProgressVitalSignsSolidified();
         const options = inpatientLoadExtendedLisOptions();
         extendedBox.checked = options.callExtendedLis;
+        bloodGlucoseBox.checked = options.callBloodGlucose;
+        bloodGlucoseBox.addEventListener('change', function () {
+            inpatientSaveExtendedLisOptions(extendedBox.checked, mergeBox.checked, bloodGlucoseBox.checked);
+            showStatus('血糖谱开关已记忆；重新读取或预处理后应用。已有基线保留。', 'success');
+        });
         mergeBox.checked = options.mergeSummaryTitle;
         mergeBox.disabled = !options.callExtendedLis;
         if (!options.callExtendedLis) mergeBox.parentElement.style.opacity = '.52';
@@ -31140,6 +31555,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
             status(lisStatus, lis
                 ? '当前患者LIS' + Number(lis.lisReportCount || 0) + '份' +
                   (lis.extendedReportCount ? '；扩展LIS' + lis.extendedReportCount + '份' : '') +
+                  (lis.bloodGlucoseText ? '；血糖谱' + Number(lis.bloodGlucoseCount || 0) + '条' : '') +
                   '；金域申请' + progressLisPacsKingMedCachedCountLabel(lis) +
                   '；PACS申请' + Number(lis.pacsOrderCount || 0) +
                   '条/实际报告' + Number(lis.pacsReportCount || 0) +
@@ -31195,14 +31611,14 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
         });
         inpatientBindBaselineVisualButton(modal, '.discharge-lis-visual', function () {
             const id = identity(), cache = lisCache(id);
-            return {kind:'lis', value:lisRaw.value, identity:id, cache:cache, extendedText:extendedBox.checked && cache ? cache.extendedText : ''};
+            return {kind:'lis', value:lisRaw.value, identity:id, cache:cache, extendedText:extendedBox.checked && cache ? cache.extendedText : '', bloodGlucoseText:bloodGlucoseBox.checked && cache ? cache.bloodGlucoseText : ''};
         });
 
         modal.querySelector('.discharge-lis-baseline').addEventListener('click',function () {
             try {
                 const id = identity();
                 openPatientAiManualEditor({baselineVisual:'lis', identity:id,
-                    visualOptions:function () {const cache = lisCache(id); return {cache:cache, extendedText:extendedBox.checked && cache ? cache.extendedText : ''};},
+                    visualOptions:function () {const cache = lisCache(id); return {cache:cache, extendedText:extendedBox.checked && cache ? cache.extendedText : '', bloodGlucoseText:bloodGlucoseBox.checked && cache ? cache.bloodGlucoseText : ''};},
                     title:'出院记录LIS/PACS原始基线',
                     hint:'目标：' + patientIdentityLabel(id) + '；修改后旧结果和扩展LIS结果清空。',
                     value:lisRaw.value,saveLabel:'保存基线',
@@ -31243,6 +31659,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
                 }
                 saveLis(Object.assign({},lisCache(id) || {},{
                     identity:id,rawText:raw,extendedText:'',extendedReportCount:0,
+                    bloodGlucoseText:'',bloodGlucoseCount:0,bloodGlucoseCapturedAt:'',
                     resultText:'',processingMode:'',manuallyEditedAt:stamp()}));
                 lisResult.value = '';
                 render(id);
@@ -31405,7 +31822,15 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
                     core.data.range.endDate !== range.end) {
                     throw new Error('读取期间患者住院日期范围已变更，请重新读取');
                 }
+                const glucose = await inpatientBloodGlucoseOptionalFetch(interfaceRecord,modal,bloodGlucoseBox.checked,lisCache(id));
+                progressLisPacsThrowIfAborted(modal);
+                stillCurrent(id);
+                const glucoseRange = dischargeLisPacsQueryRange(modal,id,interfaceRecord);
+                if (glucoseRange.start !== range.start || glucoseRange.end !== range.end) {
+                    throw new Error('血糖谱读取期间住院日期范围已改变，本次结果未写入缓存');
+                }
                 saveLis({identity:id,rawText:core.text,resultText:'',
+                    bloodGlucoseText:glucose.text,bloodGlucoseCount:glucose.count,bloodGlucoseCapturedAt:glucose.capturedAt,
                     extendedText:ext ? ext.text : '',
                     extendedReportCount:ext ? ext.reportCount : 0,
                     queryStart:range.start,queryEnd:range.end,
@@ -31413,7 +31838,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
                     lisOrderCount:core.lisOrderCount,lisReportCount:core.lisReportCount,
                     pacsOrderCount:core.pacsCount,pacsReportCount:core.pacsReportCount,
                     warnings:(core.warnings || []).concat(ext ? ext.warnings || [] :
-                        extWarning ? [extWarning] : []),capturedAt:stamp()});
+                        extWarning ? [extWarning] : []).concat(glucose.warnings),capturedAt:stamp()});
                 render(id);
                 showStatus('LIS/PACS基线已保存，请预处理；' +
                     (extWarning || '报告和申请请分别核对。'),'success');
@@ -31436,7 +31861,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
                     ? '【接口读取不完整】\n' + warnings.join('；') +
                       '\n缺失接口或报告不能视为阴性结果。\n' : '') +
                     inpatientLisPacsOutputWithExtended(data,old.extendedText,
-                        full,extendedBox.checked,mergeBox.checked);
+                        full,extendedBox.checked,mergeBox.checked,old.bloodGlucoseText,bloodGlucoseBox.checked);
                 if (output.length > 60000) throw new Error('结果超过60000字符');
                 saveLis(Object.assign({},old,{identity:id,rawText:raw,
                     resultText:output,processingMode:full ? 'full' : 'program-preprocess',
@@ -31521,7 +31946,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
                     '<div class="discharge-section">' +
                         '<div class="discharge-title">⑤ LIS/PACS提取（院内接口 → 摘要 / 完整基线）</div>' +
                         '<div class="discharge-content">' +
-                            '<div class="discharge-row discharge-clinical-actions"><button type="button" class="primary discharge-lis-fetch">从HIS接口读取原始数据</button><button type="button" class="primary discharge-lis-preprocess">预处理</button><button type="button" class="primary discharge-lis-visual" title="只读查看当前目标患者的LIS/PACS完整报告，不调用AI">可视化渲染</button><button type="button" class="secondary discharge-lis-full">完整基线</button><button type="button" class="secondary discharge-lis-baseline">基线数据</button><button type="button" class="secondary discharge-lis-copy">复制结果</button><button type="button" class="secondary discharge-lis-abort" disabled>中止提取</button><button type="button" class="danger discharge-lis-clear">清空当前患者LIS/PACS</button><label class="discharge-clinical-option" title="按住院号读取赛雅特扩展LIS；失败保留院内接口结果"><input type="checkbox" class="inpatient-lis-call-extended">调用扩展LIS接口</label><label class="discharge-clinical-option" title="开启时并入LIS程序摘要，关闭时单列扩展LIS程序摘要"><input type="checkbox" class="inpatient-lis-merge-summary-title">合并摘要标题</label></div>' +
+                            '<div class="discharge-row discharge-clinical-actions"><button type="button" class="primary discharge-lis-fetch">从HIS接口读取原始数据</button><button type="button" class="primary discharge-lis-preprocess">预处理</button><button type="button" class="primary discharge-lis-visual" title="只读查看当前目标患者的LIS/PACS完整报告，不调用AI">可视化渲染</button><button type="button" class="secondary discharge-lis-full">完整基线</button><button type="button" class="secondary discharge-lis-baseline">基线数据</button><button type="button" class="secondary discharge-lis-copy">复制结果</button><button type="button" class="secondary discharge-lis-abort" disabled>中止提取</button><button type="button" class="danger discharge-lis-clear">清空当前患者LIS/PACS</button><label class="discharge-clinical-option" title="按住院号读取赛雅特扩展LIS；失败保留院内接口结果"><input type="checkbox" class="inpatient-lis-call-extended">调用扩展LIS接口</label><label title="读取当前住院号及本次日期范围的血糖谱；完整基线保留拒测，预处理按日输出异常、无异常或无；不调用AI" style="display:flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;"><input type="checkbox" class="inpatient-lis-call-blood-glucose">调用血糖谱接口</label><label class="discharge-clinical-option" title="开启时并入LIS程序摘要，关闭时单列扩展LIS程序摘要"><input type="checkbox" class="inpatient-lis-merge-summary-title">合并摘要标题</label></div>' +
                             '<div class="discharge-status discharge-lis-status warn">尚未读取当前患者LIS/PACS。</div>' +
                             '<textarea class="discharge-lis-raw" style="display:none!important;"></textarea>' +
                             '<div class="discharge-hint">结果可编辑并自动加入出院记录；金域和PACS申请清单与实际报告结果分别展示。原始JSON只保存在本机患者缓存。</div>' +
@@ -44917,10 +45342,10 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
      ******************************************************************/
 
     const SUITE_BACKUP_SCRIPT_VERSION =
-        "2.41.88";
+        "2.41.91";
 
     const SUITE_BACKUP_SCRIPT_DESCRIPTION =
-        "v2.41.88：自定义病程规则新增副主任医师姓名，与主任医师姓名互斥；同步切换当前提示词及日期规划中的姓名和职称；保留其余功能";
+        "v2.41.91：病程及出院记录AI接入血糖谱接口、完整基线与逐日程序摘要，支持完整可视化；保留其余功能";
 
     const SUITE_BACKUP_ADAPTER_KEY =
         "inpatient";
@@ -45341,12 +45766,13 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
             "// @name         智慧医疗病案首页－自动填写住院信息",
             "// @namespace    http://tampermonkey.net/",
             "// @version      " + SUITE_BACKUP_SCRIPT_VERSION,
-            "// @description  " + SUITE_BACKUP_SCRIPT_DESCRIPTION,
+            "// @description  v2.41.91：修复LIS分页回传与晚注入会话恢复；血糖谱兼容Windows本机路由诊断；保留其余功能",
             "// @match        *://11.12.199.244:8003/*",
             "// @match        *://11.12.199.5:8003/*",
             "// @match        *://11.12.199.244:8000/*",
             "// @match        *://11.12.199.5:8000/*",
             "// @match        https://lis.seamaty.net/*",
+            "// @match        http://11.12.199.3:8996/*",
             "// @grant        GM_xmlhttpRequest",
             "// @grant        GM_getValue",
             "// @grant        GM_setValue",
@@ -45358,6 +45784,7 @@ CT仅写“腔隙灶/腔隙性梗死灶”，不得自行诊断“急性脑梗�
             "// @connect      11.12.199.244",
             "// @connect      11.12.199.5",
             "// @connect      11.12.199.2",
+            "// @connect      11.12.199.3",
             "// @connect      lis.seamaty.net",
             "// @run-at       document-start",
             "// ==/UserScript==",
