@@ -4,7 +4,7 @@
   "rules": [
     {
       "id": "global-match-2",
-      "pattern": "http://180.97.221.152:8003/",
+      "pattern": "*://180.97.221.152:8003/*",
       "enabled": true,
       "modules": [
         "suite-manager",
